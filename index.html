@@ -169,6 +169,14 @@
             cursor: grabbing;
         }
 
+        .canvas-container.drag-out-ready {
+            box-shadow: inset 0 0 0 3px var(--button-mode-active-bg);
+        }
+
+        #imageCanvas.drag-out-ready {
+            cursor: copy !important;
+        }
+
         .status-bar-flex-container {
             display: flex;
             justify-content: space-between;
@@ -582,7 +590,7 @@
         <label for="loadImageInput" class="file-input-label" role="button" aria-label="Open images or PDF" title="Open images or PDF (or drag files onto the canvas)">🖼️ Open / PDF</label>
         <button id="pasteImageBtn" title="Paste Image from Clipboard (Ctrl+V)">📥 Paste</button>
         <button id="saveImageBtn" title="Save Image (Ctrl+S)" disabled>💾 Save</button>
-        <button id="copyImageBtn" title="Copy current image with markers to clipboard (Ctrl+C)" disabled>📋
+        <button id="copyImageBtn" title="Copy current image with markers as PNG (Ctrl+C)" disabled>📋
             Copy</button>
         <button id="undoBtn" title="Undo last action (Ctrl+Z)" disabled>↩️ Undo</button>
         <button id="redoBtn" title="Redo last undone action (Ctrl+Y / Ctrl+Shift+Z)" disabled>↪️ Redo</button>
@@ -598,7 +606,7 @@
     </div>
 
     <div class="canvas-container" id="canvasDropArea">
-        <canvas id="imageCanvas"></canvas>
+        <canvas id="imageCanvas" draggable="true"></canvas>
     </div>
 
     <div class="status-bar-flex-container">
@@ -641,7 +649,7 @@
                 <input type="text" id="fontFamilyInput" value="Arial">
             </div>
             <div class="setting-item">
-                <label for="saveFormatSelect">Save Format:</label>
+                <label for="saveFormatSelect">Save / Drag Format:</label>
                 <select id="saveFormatSelect">
                     <option value="auto">Auto (PNG / JPEG)</option>
                     <option value="webp">WebP (.webp)</option>

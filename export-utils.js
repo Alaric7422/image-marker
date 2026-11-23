@@ -83,23 +83,20 @@ export function canvasToBlob(canvas, mimeType, quality) {
 }
 
 /**
- * Attempts to copy a canvas to the clipboard as WebP using a 3-tier browser-safe
- * capability check, falling back to PNG when OS/browser clipboard rejects WebP.
+ * Copies a canvas to the clipboard as standard PNG and returns its byte size.
  * Never swallows NotAllowedError / SecurityError permission denials.
  *
  * @param {HTMLCanvasElement} canvas
  * @param {{
- *   quality?: number,
  *   clipboard?: { write: Function },
  *   ClipboardItemCtor?: any,
  *   toBlob?: Function
  * }} [options]
- * @returns {Promise<{format: 'webp'|'web-webp+png'|'png-fallback', size: number, pngSize?: number, webpEncoded?: boolean}>}
+ * @returns {Promise<{format: 'png', size: number}>}
  */
-export async function copyCanvasWithWebpFallback(
+export async function copyCanvasAsPng(
     canvas,
     {
-        quality = 0.9,
         clipboard = globalThis.navigator?.clipboard,
         ClipboardItemCtor = globalThis.ClipboardItem,
         toBlob = canvasToBlob,
@@ -109,48 +106,129 @@ export async function copyCanvasWithWebpFallback(
         throw new Error('Clipboard API for writing images not supported by your browser.');
     }
 
-    const supports = mime =>
-        typeof ClipboardItemCtor.supports === 'function' && ClipboardItemCtor.supports(mime);
-    const isPermissionError = err =>
-        err?.name === 'NotAllowedError' || err?.name === 'SecurityError';
-
-    const webpBlob = await toBlob(canvas, 'image/webp', quality);
-    const hasWebp = Boolean(webpBlob && webpBlob.type === 'image/webp');
-
-    // Tier 1: Native 'image/webp' clipboard support
-    if (hasWebp && supports('image/webp')) {
-        try {
-            await clipboard.write([new ClipboardItemCtor({ 'image/webp': webpBlob })]);
-            return { format: 'webp', size: webpBlob.size };
-        } catch (err) {
-            if (isPermissionError(err)) throw err;
-        }
-    }
-
-    // Tier 2: Chromium custom web format 'web image/webp' paired with PNG fallback
-    let pngBlob = null;
-    if (hasWebp && supports('web image/webp')) {
-        pngBlob = await toBlob(canvas, 'image/png');
-        if (pngBlob) {
-            try {
-                await clipboard.write([
-                    new ClipboardItemCtor({
-                        'web image/webp': webpBlob,
-                        'image/png': pngBlob,
-                    }),
-                ]);
-                return { format: 'web-webp+png', size: webpBlob.size, pngSize: pngBlob.size };
-            } catch (err) {
-                if (isPermissionError(err)) throw err;
-            }
-        }
-    }
-
-    // Tier 3: Standard 'image/png' fallback
-    pngBlob = pngBlob || (await toBlob(canvas, 'image/png'));
+    const pngBlob = await toBlob(canvas, 'image/png');
     if (!pngBlob) {
         throw new Error('Failed to create image blob for copying.');
     }
     await clipboard.write([new ClipboardItemCtor({ 'image/png': pngBlob })]);
-    return { format: 'png-fallback', size: pngBlob.size, webpEncoded: hasWebp };
+    return { format: 'png', size: pngBlob.size };
+}
+
+/**
+ * Formats a byte count into KB or MB for human-readable status messages.
+ * @param {number} bytes
+ * @returns {string}
+ */
+export function formatFileSize(bytes) {
+    if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) {
+        return '0 KB';
+    }
+    if (bytes >= 1024 * 1024) {
+        return `${(bytes / (1024 * 1024)).toFixed(2).replace(/\.?0+$/, '')} MB`;
+    }
+    return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+/**
+ * Estimates decoded byte length from a base64 data URL.
+ * @param {string} dataURL
+ * @returns {number}
+ */
+export function estimateDataUrlBytes(dataURL) {
+    if (typeof dataURL !== 'string') return 0;
+    const commaIdx = dataURL.indexOf(',');
+    if (commaIdx === -1) return 0;
+    const header = dataURL.slice(0, commaIdx);
+    const payload = dataURL.slice(commaIdx + 1).trim();
+    if (!payload || !/;base64$/i.test(header)) return 0;
+    let padding = 0;
+    if (payload.endsWith('==')) padding = 2;
+    else if (payload.endsWith('=')) padding = 1;
+    return Math.max(0, Math.floor((payload.length * 3) / 4) - padding);
+}
+
+/**
+ * Builds the `_numbered.<ext>` export filename from an original image name.
+ * @param {string|undefined} originalName
+ * @param {string} fileExtension
+ * @returns {string}
+ */
+export function buildExportFilename(originalName, fileExtension) {
+    const currentName = originalName || 'image';
+    const dotIdx = currentName.lastIndexOf('.');
+    const base = dotIdx > 0 ? currentName.substring(0, dotIdx) : currentName;
+    return `${base}_numbered${fileExtension}`;
+}
+
+/**
+ * Converts a base64 data URL synchronously into a Blob.
+ * @param {string} dataURL
+ * @returns {Blob}
+ */
+export function dataUrlToBlob(dataURL) {
+    if (typeof dataURL !== 'string') {
+        throw new Error('Invalid base64 data URL.');
+    }
+    const match = /^data:([^;,]+);base64,(.*)$/.exec(dataURL.trim());
+    if (!match) {
+        throw new Error('Invalid base64 data URL.');
+    }
+    const mimeType = match[1];
+    const binary = atob(match[2]);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+        bytes[i] = binary.charCodeAt(i);
+    }
+    return new Blob([bytes], { type: mimeType });
+}
+
+/**
+ * Escapes characters unsafe inside double-quoted HTML attributes.
+ * @param {string} value
+ * @returns {string}
+ */
+export function escapeHtmlAttr(value) {
+    return String(value)
+        .replace(/&/g, '&amp;')
+        .replace(/"/g, '&quot;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+}
+
+/**
+ * Builds drag-out payload strings for DownloadURL (desktop/Explorer) and
+ * HTML/URI (cross-tab rich-text editors). Intentionally omits text/plain.
+ * @param {{ dataURL: string, mimeType: string, filename: string, blobUrl: string }} artifact
+ * @returns {{ downloadUrl: string, html: string, uriList: string }}
+ */
+export function buildDragOutData({ dataURL, mimeType, filename, blobUrl }) {
+    return {
+        downloadUrl: `${mimeType}:${filename}:${blobUrl}`,
+        html: `<img src="${dataURL}" alt="${escapeHtmlAttr(filename)}">`,
+        uriList: dataURL,
+    };
+}
+
+/**
+ * Populates a DataTransfer object with drag-out payloads safely across engines.
+ * @param {DataTransfer} dataTransfer
+ * @param {{ downloadUrl: string, html: string, uriList: string }} dragData
+ */
+export function populateDragDataTransfer(dataTransfer, dragData) {
+    if (!dataTransfer || typeof dataTransfer.setData !== 'function') return;
+    try {
+        dataTransfer.setData('DownloadURL', dragData.downloadUrl);
+    } catch {
+        // Custom DownloadURL type is Chromium-specific; ignore on other engines.
+    }
+    try {
+        dataTransfer.setData('text/html', dragData.html);
+    } catch {
+        // Ignore if engine restricts text/html during synthetic tests.
+    }
+    try {
+        dataTransfer.setData('text/uri-list', dragData.uriList);
+    } catch {
+        // Ignore if engine restricts text/uri-list.
+    }
 }

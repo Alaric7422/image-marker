@@ -146,17 +146,13 @@ test('preserves higher 3840px export cap for combined images and exports WebP wh
     expect(webpBuffer.subarray(8, 12).toString('ascii')).toBe('WEBP');
 });
 
-test('copy button uses WebP capability tiers and falls back cleanly to PNG', async ({ page }) => {
+test('copy button copies plain PNG and reports exact size', async ({ page }) => {
     const img = await makePngFile(page, 'sample.png', 300, 200, '#123456');
     await page.locator('#loadImageInput').setInputFiles([img]);
 
-    // Tier 2 simulation: web image/webp + image/png supported
     await page.evaluate(() => {
         window.__copiedMimeSets = [];
         class MockClipboardItem {
-            static supports(mime) {
-                return mime === 'web image/webp' || mime === 'image/png';
-            }
             constructor(items) {
                 this.items = items;
                 this.types = Object.keys(items);
@@ -174,18 +170,62 @@ test('copy button uses WebP capability tiers and falls back cleanly to PNG', asy
     });
 
     await page.locator('#copyImageBtn').click();
-    await expect(page.locator('#statusBar')).toContainText('WebP + PNG fallback');
-    const tier2Types = await page.evaluate(() => window.__copiedMimeSets);
-    expect(tier2Types).toEqual([[['web image/webp', 'image/png']]]);
+    await expect(page.locator('#statusBar')).toContainText('Image copied as PNG (');
+    const copiedTypes = await page.evaluate(() => window.__copiedMimeSets);
+    expect(copiedTypes).toEqual([[['image/png']]]);
+});
 
-    // Tier 3 simulation: only PNG supported
-    await page.evaluate(() => {
-        window.__copiedMimeSets = [];
-        window.ClipboardItem.supports = mime => mime === 'image/png';
+test('hold-to-drag prepares WebP drag-out payload in Mode A without placing stray marker', async ({ page }) => {
+    const img = await makePngFile(page, 'dragme.png', 300, 200, '#2266aa');
+    await page.locator('#loadImageInput').setInputFiles([img]);
+
+    // Configure WebP in Settings
+    await page.locator('#imageSelect').selectOption('action:settings');
+    await page.locator('#saveFormatSelect').selectOption('webp');
+    await page.locator('#webpQualityInput').fill('80');
+    await page.locator('#saveSettingsBtn').click();
+
+    await page.locator('#modeABtn').click();
+    const box = await page.locator('#imageCanvas').boundingBox();
+    const cx = box.x + box.width / 2;
+    const cy = box.y + box.height / 2;
+
+    // Quick click places Marker #1
+    await page.mouse.click(cx, cy);
+    await expect(page.locator('#undoBtn')).toBeEnabled();
+    await expect(page.locator('#statusBar')).toContainText('Placed Mode A #1.');
+
+    // Hold still >= 450ms activates drag-out ready state
+    await page.mouse.move(cx, cy);
+    await page.mouse.down();
+    await page.waitForTimeout(480);
+    await expect(page.locator('#canvasDropArea')).toHaveClass(/drag-out-ready/);
+    await expect(page.locator('#statusBar')).toContainText('Ready to drag out dragme_numbered.webp');
+
+    // Dispatch dragstart while drag-out-ready and verify DataTransfer entries
+    const dragPayload = await page.evaluate(() => {
+        const canvas = document.getElementById('imageCanvas');
+        const store = {};
+        const dt = new DataTransfer();
+        const origSetData = dt.setData.bind(dt);
+        dt.setData = (k, v) => {
+            store[k] = v;
+            try { origSetData(k, v); } catch { }
+        };
+        const evt = new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt });
+        canvas.dispatchEvent(evt);
+        const endEvt = new DragEvent('dragend', { bubbles: true, cancelable: true, dataTransfer: dt });
+        canvas.dispatchEvent(endEvt);
+        return store;
     });
 
-    await page.locator('#copyImageBtn').click();
-    await expect(page.locator('#statusBar')).toContainText('copied as PNG');
-    const tier3Types = await page.evaluate(() => window.__copiedMimeSets);
-    expect(tier3Types).toEqual([[['image/png']]]);
+    await page.mouse.up();
+    await expect(page.locator('#canvasDropArea')).not.toHaveClass(/drag-out-ready/);
+    // Marker count stayed 1 (hold did not place marker #2)
+    await expect(page.locator('#statusBar')).not.toContainText('Placed Mode A #2');
+
+    expect(dragPayload['DownloadURL']).toMatch(/^image\/webp:dragme_numbered\.webp:blob:/);
+    expect(dragPayload['text/html']).toMatch(/^<img src="data:image\/webp;base64,/);
+    expect(dragPayload['text/uri-list']).toMatch(/^data:image\/webp;base64,/);
+    expect(dragPayload['text/plain']).toBeUndefined();
 });

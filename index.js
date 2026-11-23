@@ -4,7 +4,13 @@ import {
     getTargetExportLimits,
     resolveSaveFormat,
     parseWebpQuality,
-    copyCanvasWithWebpFallback,
+    copyCanvasAsPng,
+    formatFileSize,
+    estimateDataUrlBytes,
+    buildExportFilename,
+    dataUrlToBlob,
+    buildDragOutData,
+    populateDragDataTransfer,
 } from './export-utils.js';
 
 // @ts-nocheck
@@ -83,6 +89,15 @@ class ImageEditor {
     dragOccurred = false; // Flag to distinguish mouse drag from click
     isSpacePressed = false; // Flag for spacebar panning
     hoveredMarkerIndex = -1; // Index of marker hovered by mouse
+    DRAG_HOLD_DELAY_MS = 200;
+    DRAG_HOLD_MOVE_THRESHOLD = 6;
+    dragHoldTimer = null;
+    dragHoldStart = null;
+    leftButtonDown = false;
+    isReadyToDragOut = false;
+    isDraggingOut = false;
+    suppressNextClick = false;
+    preparedDragPayload = null;
     settings = {
         fontFamily: "Arial",
         fontSize: 40,
@@ -189,8 +204,10 @@ class ImageEditor {
         this.canvas.addEventListener('wheel', (e) => this.handleWheelZoom(e), { passive: false });
         this.canvas.addEventListener('mousedown', (e) => this.handleMouseDown(e));
         this.canvas.addEventListener('mousemove', (e) => this.handleMouseMove(e));
-        this.canvas.addEventListener('mouseup', (e) => this.handleMouseUp(e)); // Pass event
-        this.canvas.addEventListener('mouseleave', () => this.handleMouseUp()); // Also call on mouseleave to reset panning state
+        window.addEventListener('mouseup', (e) => this.handleMouseUp(e));
+        this.canvas.addEventListener('mouseleave', () => this.handleCanvasMouseLeave());
+        this.canvas.addEventListener('dragstart', (e) => this.handleCanvasDragStart(e));
+        this.canvas.addEventListener('dragend', (e) => this.handleCanvasDragEnd(e));
         this.canvas.addEventListener('contextmenu', (e) => this.handleContextMenu(e)); // Right click to delete marker
         // Canvas Touch Events
         this.canvas.addEventListener('touchstart', (e) => this.handleTouchStart(e), { passive: false });
@@ -453,6 +470,7 @@ class ImageEditor {
         if (files.length) await this.importFiles(files, true);
     }
     handleDragOver(event) {
+        if (this.isDraggingOut) return;
         event.preventDefault();
         event.stopPropagation();
         if (event.dataTransfer) {
@@ -461,6 +479,7 @@ class ImageEditor {
         this.canvasDropArea.style.borderColor = 'var(--button-mode-active-bg)';
     }
     async handleDrop(event) {
+        if (this.isDraggingOut) return;
         event.preventDefault();
         event.stopPropagation();
         this.canvasDropArea.style.borderColor = 'var(--input-border)';
@@ -931,6 +950,10 @@ class ImageEditor {
         return { x: originalX, y: originalY };
     }
     handleCanvasClick(event) {
+        if (this.suppressNextClick) {
+            this.suppressNextClick = false;
+            return;
+        }
         // If a drag occurred with the mouse or spacebar is pressed, don't treat this click as a marker placement.
         if (this.dragOccurred || this.isSpacePressed) {
             return;
@@ -1151,10 +1174,33 @@ class ImageEditor {
         this.panY = centerY - imgPointY * this.zoomLevel - (this.displayHeight - this.originalImage.naturalHeight * this.zoomLevel) / 2;
         this.redrawCanvas();
     }
+    clearDragHoldTimer() {
+        if (this.dragHoldTimer) {
+            clearTimeout(this.dragHoldTimer);
+            this.dragHoldTimer = null;
+        }
+    }
+    resetDragOutReadyVisuals() {
+        this.canvasDropArea?.classList.remove('drag-out-ready');
+        this.canvas?.classList.remove('drag-out-ready');
+    }
+    scheduleRevokeBlobUrl(blobUrl) {
+        if (!blobUrl) return;
+        window.setTimeout(() => {
+            try { URL.revokeObjectURL(blobUrl); } catch { }
+        }, 30000);
+    }
+    prepareDragOutPayload() {
+        const artifact = this.buildExportArtifact();
+        const blob = dataUrlToBlob(artifact.dataURL);
+        const blobUrl = URL.createObjectURL(blob);
+        return { ...artifact, blobUrl };
+    }
     handleMouseDown(event) {
         if (event.pointerType !== undefined && event.pointerType !== 'mouse')
             return;
         this.dragOccurred = false; // Reset drag flag for new mouse interaction
+        this.suppressNextClick = false;
         if (!this.originalImage)
             return;
         // Clear any touch-related intentions
@@ -1172,6 +1218,7 @@ class ImageEditor {
         }
 
         if (event.button === 1 || this.isSpacePressed) { // Middle mouse button or Spacebar+Click always pans
+            this.clearDragHoldTimer();
             this.isPanning = true;
             this.lastPanX = event.clientX;
             this.lastPanY = event.clientY;
@@ -1179,15 +1226,66 @@ class ImageEditor {
             event.preventDefault();
             return;
         }
-        else if (event.button === 0) { // Left mouse button
-            this.isPanning = true;
+        else if (event.button === 0) { // Left mouse button: quick click marks, immediate move pans, >=400ms hold readies drag-out
+            this.clearDragHoldTimer();
+            this.resetDragOutReadyVisuals();
+            if (this.preparedDragPayload?.blobUrl) {
+                try { URL.revokeObjectURL(this.preparedDragPayload.blobUrl); } catch { }
+                this.preparedDragPayload = null;
+            }
+            this.leftButtonDown = true;
+            this.isPanning = false;
+            this.isReadyToDragOut = false;
+            this.dragHoldStart = { x: event.clientX, y: event.clientY };
             this.lastPanX = event.clientX;
             this.lastPanY = event.clientY;
-            this.canvas.style.cursor = 'grabbing';
-            event.preventDefault();
+
+            if (this.getOriginalImageCoordinatesFromScreenPoint(event.clientX, event.clientY) !== null) {
+                this.dragHoldTimer = window.setTimeout(() => {
+                    this.dragHoldTimer = null;
+                    if (!this.leftButtonDown || this.isPanning || !this.originalImage) {
+                        return;
+                    }
+                    try {
+                        const payload = this.prepareDragOutPayload();
+                        this.preparedDragPayload = payload;
+                        this.isReadyToDragOut = true;
+                        this.suppressNextClick = true;
+                        this.canvasDropArea?.classList.add('drag-out-ready');
+                        this.canvas?.classList.add('drag-out-ready');
+                        this.updateCursorStyle();
+                        this.showStatus(
+                            `Ready to drag out ${payload.filename} (${payload.label}, ${payload.sizeLabel}) — drag to drop.`,
+                            false,
+                            0
+                        );
+                    }
+                    catch (err) {
+                        console.error('Failed to prepare drag-out payload:', err);
+                        this.showStatus(`Failed to prepare drag-out: ${err.message}`, true);
+                    }
+                }, this.DRAG_HOLD_DELAY_MS);
+            }
         }
     }
     handleMouseMove(event) {
+        if (this.leftButtonDown && !this.isReadyToDragOut && !this.isPanning && this.dragHoldStart && (event.pointerType === undefined || event.pointerType === 'mouse') && this.originalImage) {
+            const dist = Math.hypot(event.clientX - this.dragHoldStart.x, event.clientY - this.dragHoldStart.y);
+            if (dist > this.DRAG_HOLD_MOVE_THRESHOLD) {
+                this.clearDragHoldTimer();
+                this.isPanning = true;
+                this.dragOccurred = true;
+                const dx = event.clientX - this.lastPanX;
+                const dy = event.clientY - this.lastPanY;
+                this.panX += dx;
+                this.panY += dy;
+                this.lastPanX = event.clientX;
+                this.lastPanY = event.clientY;
+                this.redrawCanvas();
+                this.updateCursorStyle();
+                return;
+            }
+        }
         if (this.isPanning && (event.pointerType === undefined || event.pointerType === 'mouse') && this.originalImage) {
             this.dragOccurred = true; // Mouse moved while panning button was down
             const dx = event.clientX - this.lastPanX;
@@ -1199,7 +1297,7 @@ class ImageEditor {
             this.redrawCanvas();
             return;
         }
-        if (this.originalImage && !this.isPanning) {
+        if (this.originalImage && !this.isPanning && !this.leftButtonDown) {
             const prevHovered = this.hoveredMarkerIndex;
             this.hoveredMarkerIndex = this.getMarkerIndexAtScreenPoint(event.clientX, event.clientY);
             if (prevHovered !== this.hoveredMarkerIndex) {
@@ -1208,14 +1306,84 @@ class ImageEditor {
             }
         }
     }
-    handleMouseUp(event) {
+    handleCanvasMouseLeave() {
+        if (this.isDraggingOut || this.isReadyToDragOut) {
+            return;
+        }
+        this.clearDragHoldTimer();
         if (this.isPanning) {
             this.isPanning = false;
+            this.updateCursorStyle();
         }
+    }
+    handleCanvasDragStart(event) {
+        if (!this.isReadyToDragOut || !this.preparedDragPayload) {
+            event.preventDefault();
+            if (this.leftButtonDown && !this.isPanning) {
+                this.clearDragHoldTimer();
+                this.isPanning = true;
+                this.dragOccurred = true;
+                this.updateCursorStyle();
+            }
+            return;
+        }
+        this.isDraggingOut = true;
+        this.isPanning = false;
+        this.dragOccurred = true;
+        if (event.dataTransfer) {
+            event.dataTransfer.effectAllowed = 'copy';
+            populateDragDataTransfer(event.dataTransfer, buildDragOutData(this.preparedDragPayload));
+        }
+        this.showStatus(
+            `Dragging ${this.preparedDragPayload.filename} (${this.preparedDragPayload.label}, ${this.preparedDragPayload.sizeLabel})...`,
+            false,
+            0
+        );
+    }
+    handleCanvasDragEnd(event) {
+        const payload = this.preparedDragPayload;
+        this.clearDragHoldTimer();
+        this.resetDragOutReadyVisuals();
+        this.isDraggingOut = false;
+        this.isReadyToDragOut = false;
+        this.leftButtonDown = false;
+        this.dragHoldStart = null;
+        this.preparedDragPayload = null;
+        window.setTimeout(() => { this.suppressNextClick = false; }, 0);
+        this.updateCursorStyle();
+        if (payload) {
+            this.scheduleRevokeBlobUrl(payload.blobUrl);
+            if (event.dataTransfer?.dropEffect && event.dataTransfer.dropEffect !== 'none') {
+                this.showStatus(`Dragged out ${payload.filename} (${payload.label}, ${payload.sizeLabel}).`, false, 2500);
+            }
+            else {
+                this.showStatus("Drag cancelled.", false, 2500);
+            }
+        }
+    }
+    handleMouseUp(event) {
+        if (this.isDraggingOut) {
+            return;
+        }
+        this.clearDragHoldTimer();
+        this.resetDragOutReadyVisuals();
+        if (this.isReadyToDragOut && this.preparedDragPayload) {
+            try { URL.revokeObjectURL(this.preparedDragPayload.blobUrl); } catch { }
+            this.preparedDragPayload = null;
+            this.isReadyToDragOut = false;
+            this.showStatus("Drag cancelled.", false, 1500);
+        }
+        this.isPanning = false;
+        this.leftButtonDown = false;
+        this.dragHoldStart = null;
         this.updateCursorStyle();
     }
     updateCursorStyle() {
         this.canvas.classList.toggle('panning', this.isPanning);
+        if (this.isReadyToDragOut) {
+            this.canvas.style.cursor = 'copy';
+            return;
+        }
         if (this.isPanning) {
             this.canvas.style.cursor = 'grabbing';
             return;
@@ -1587,11 +1755,7 @@ class ImageEditor {
         });
         return tempCanvas;
     }
-    saveImage() {
-        if (!this.originalImage || this.currentImageIndex < 0 || !this.loadedImages[this.currentImageIndex]) {
-            this.showStatus("No image to save.", true);
-            return;
-        }
+    buildExportArtifact() {
         const currentImageEntry = this.loadedImages[this.currentImageIndex];
         const fmt = resolveSaveFormat(this.settings.saveFormat, currentImageEntry.mimeType);
         const { targetWidthLandscape, targetHeightPortrait } = getTargetExportLimits(currentImageEntry, {
@@ -1601,7 +1765,10 @@ class ImageEditor {
         });
         const tempCanvas = this.createFinalImageCanvas(targetWidthLandscape, targetHeightPortrait, fmt.opaque);
         let dataURL;
-        let fileExtension;
+        let fileExtension = fmt.extension;
+        let mimeType = fmt.mimeType;
+        let label = fmt.label;
+        let webpFallback = false;
         const jpegQuality = 0.92;
         try {
             if (fmt.mimeType === 'image/webp') {
@@ -1609,34 +1776,48 @@ class ImageEditor {
                 if (!encoded.startsWith('data:image/webp')) {
                     dataURL = tempCanvas.toDataURL('image/png');
                     fileExtension = '.png';
-                    this.showStatus("WebP encoding is not supported by this browser; saved as PNG.", false);
+                    mimeType = 'image/png';
+                    label = 'PNG';
+                    webpFallback = true;
                 }
                 else {
                     dataURL = encoded;
-                    fileExtension = '.webp';
-                    this.showStatus(`Image saved as WebP (quality ${this.settings.webpQuality}%).`, false);
                 }
             }
             else if (fmt.mimeType === 'image/jpeg') {
                 dataURL = tempCanvas.toDataURL('image/jpeg', jpegQuality);
-                fileExtension = '.jpg';
-                this.showStatus(`Image saved as JPEG (resized).`, false);
             }
             else {
                 dataURL = tempCanvas.toDataURL('image/png');
-                fileExtension = '.png';
-                this.showStatus("Image saved as PNG (resized).", false);
             }
         }
         finally {
             tempCanvas.width = 0;
             tempCanvas.height = 0;
         }
+        const filename = buildExportFilename(currentImageEntry.name, fileExtension);
+        const bytes = estimateDataUrlBytes(dataURL);
+        const sizeLabel = formatFileSize(bytes);
+        return { dataURL, mimeType, fileExtension, filename, label, sizeLabel, webpFallback };
+    }
+    saveImage() {
+        if (!this.originalImage || this.currentImageIndex < 0 || !this.loadedImages[this.currentImageIndex]) {
+            this.showStatus("No image to save.", true);
+            return;
+        }
+        const artifact = this.buildExportArtifact();
+        if (artifact.webpFallback) {
+            this.showStatus(`WebP encoding is not supported by this browser; saved as PNG (${artifact.sizeLabel}).`, false);
+        }
+        else if (artifact.mimeType === 'image/webp') {
+            this.showStatus(`Image saved as WebP (${artifact.sizeLabel}, quality ${this.settings.webpQuality}%).`, false);
+        }
+        else {
+            this.showStatus(`Image saved as ${artifact.label} (${artifact.sizeLabel}).`, false);
+        }
         const link = document.createElement('a');
-        const currentName = currentImageEntry.name || 'image';
-        const filenameBase = currentName.substring(0, currentName.lastIndexOf('.')) || currentName;
-        link.download = `${filenameBase}_numbered${fileExtension}`;
-        link.href = dataURL;
+        link.download = artifact.filename;
+        link.href = artifact.dataURL;
         document.body.appendChild(link);
         link.click();
         document.body.removeChild(link);
@@ -1658,18 +1839,8 @@ class ImageEditor {
         });
         const tempCanvas = this.createFinalImageCanvas(targetWidthLandscape, targetHeightPortrait, false);
         try {
-            const res = await copyCanvasWithWebpFallback(tempCanvas, {
-                quality: this.settings.webpQuality / 100,
-            });
-            if (res.format === 'webp') {
-                this.showStatus(`Image copied as WebP (${Math.max(1, Math.round(res.size / 1024))} KB).`, false);
-            }
-            else if (res.format === 'web-webp+png') {
-                this.showStatus(`Image copied as WebP + PNG fallback (${Math.max(1, Math.round(res.size / 1024))} KB WebP).`, false);
-            }
-            else {
-                this.showStatus("Image copied as PNG (browser clipboard does not support WebP directly).", false);
-            }
+            const res = await copyCanvasAsPng(tempCanvas);
+            this.showStatus(`Image copied as PNG (${formatFileSize(res.size)}).`, false);
         }
         catch (err) {
             console.error('Copy to clipboard failed:', err);
@@ -1711,7 +1882,7 @@ class ImageEditor {
         if (isError) {
             this.statusBar.classList.add('error');
         }
-        else if (message.includes("success") || message.includes("loaded") || message.includes("saved") || message.includes("undone") || message.includes("reset") || message.includes("applied") || message.includes("added") || message.includes("displaying") || message.includes("copied") || message.includes("cleared") || message.includes("JPEG") || message.includes("PNG") || message.includes("WebP") || message.includes("Created combined")) {
+        else if (message.includes("success") || message.includes("loaded") || message.includes("saved") || message.includes("undone") || message.includes("reset") || message.includes("applied") || message.includes("added") || message.includes("displaying") || message.includes("copied") || message.includes("Copied") || message.includes("cleared") || message.includes("JPEG") || message.includes("PNG") || message.includes("WebP") || message.includes("Created combined") || message.includes("Ready to drag") || message.includes("Dragged out")) {
             this.statusBar.classList.add('success');
         }
         else {
