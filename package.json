@@ -9,7 +9,7 @@
     "build:pages": "vite build --base=/image-marker/",
     "preview": "vite preview",
     "preview:pages": "vite preview --base=/image-marker/",
-    "test": "node --test tests/pdf-pages.test.js",
+    "test": "node --test tests/*.test.js",
     "test:e2e": "playwright test"
   },
   "dependencies": {

@@ -1,4 +1,12 @@
 
+import { openCombineDialog } from './combine-images.js';
+import {
+    getTargetExportLimits,
+    resolveSaveFormat,
+    parseWebpQuality,
+    copyCanvasWithWebpFallback,
+} from './export-utils.js';
+
 // @ts-nocheck
 // Using @ts-nocheck for brevity in this example to avoid extensive DOM type assertions.
 // In a real project, use proper TypeScript types for DOM elements.
@@ -11,6 +19,8 @@ class ImageEditor {
     // --- ค่าคงที่สำหรับขนาดเป้าหมาย ---
     TARGET_WIDTH_LANDSCAPE = 1920;
     TARGET_HEIGHT_PORTRAIT = 1920;
+    TARGET_WIDTH_COMBINED = 3840;
+    TARGET_HEIGHT_COMBINED = 3840;
     // DOM Elements
     loadImageInput;
     insertImageInput; // New for inserting images after current
@@ -41,6 +51,8 @@ class ImageEditor {
     circleFillColorBInput;
     circleOutlineColorInput;
     fontFamilyInput;
+    saveFormatSelect;
+    webpQualityInput;
     saveSettingsBtn;
     cancelSettingsBtn;
     // Confirm Modal Elements (New)
@@ -79,6 +91,8 @@ class ImageEditor {
         circleFillColorA: "#FFFFFF",
         circleFillColorB: "#FF0000",
         circleOutlineColor: "#000000",
+        saveFormat: "auto",
+        webpQuality: 90,
     };
     statusTimeout = null;
     MAX_FILENAME_DISPLAY_LENGTH = 30;
@@ -127,6 +141,8 @@ class ImageEditor {
         this.circleFillColorBInput = document.getElementById('circleFillColorBInput');
         this.circleOutlineColorInput = document.getElementById('circleOutlineColorInput');
         this.fontFamilyInput = document.getElementById('fontFamilyInput');
+        this.saveFormatSelect = document.getElementById('saveFormatSelect');
+        this.webpQualityInput = document.getElementById('webpQualityInput');
         this.saveSettingsBtn = document.getElementById('saveSettingsBtn');
         this.cancelSettingsBtn = document.getElementById('cancelSettingsBtn');
         // Confirm Modal Elements
@@ -193,7 +209,7 @@ class ImageEditor {
         this.confirmModalCancelBtn.addEventListener('click', () => this.closeConfirmModal());
         window.addEventListener('resize', () => this.resizeCanvas());
         document.addEventListener('keydown', (e) => {
-            if (document.getElementById('pdfImportDialog').open) return;
+            if (this.isNativeDialogOpen()) return;
             if (e.key === 'Escape') {
                 if (this.settingsModal.style.display === 'flex') {
                     this.closeSettingsModal();
@@ -221,8 +237,14 @@ class ImageEditor {
             }
         });
     }
+    isNativeDialogOpen() {
+        return Boolean(
+            document.getElementById('pdfImportDialog')?.open ||
+            document.getElementById('combineImagesDialog')?.open
+        );
+    }
     handleKeyboardShortcuts(e) {
-        if (document.getElementById('pdfImportDialog').open) return;
+        if (this.isNativeDialogOpen()) return;
         if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLSelectElement) {
             return;
         }
@@ -446,7 +468,7 @@ class ImageEditor {
         if (files.length) await this.importFiles(files);
     }
     async handleNativePaste(event) {
-        if (document.getElementById('pdfImportDialog').open) return;
+        if (this.isNativeDialogOpen()) return;
         if (!event.clipboardData)
             return;
         if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) {
@@ -599,6 +621,9 @@ class ImageEditor {
                         this.insertImageInput.click();
                     }
                     break;
+                case 'combine_images':
+                    this.openCombineImagesDialog();
+                    break;
                 case 'move_prev':
                     this.moveCurrentImage(-1);
                     break;
@@ -634,6 +659,28 @@ class ImageEditor {
         this.showStatus(`Switched to image: ${this.truncateFilename(this.loadedImages[selectedIndex].name)}`, false, 1500);
         // updateImageDropdown is called by switchToImage
     }
+    async openCombineImagesDialog() {
+        if (this.loadedImages.length === 0) {
+            this.showStatus("Load at least one image first.", true);
+            return;
+        }
+        this.saveCurrentState();
+        const combinedCount = this.loadedImages.filter(i => i.isCombined).length;
+        const result = await openCombineDialog({
+            loadedImages: this.loadedImages,
+            currentImageIndex: this.currentImageIndex,
+            combinedCount,
+        });
+        if (!result) return;
+        const entry = this.createImageEntry(result);
+        this.loadedImages.push(entry);
+        this.switchToImage(this.loadedImages.length - 1);
+        this.showStatus(
+            `Created combined image "${this.truncateFilename(entry.name)}" (${entry.image.naturalWidth} x ${entry.image.naturalHeight} px).`,
+            false,
+            4000
+        );
+    }
     moveCurrentImage(direction) {
         if (this.loadedImages.length <= 1) return;
         const newIndex = this.currentImageIndex + direction;
@@ -651,7 +698,9 @@ class ImageEditor {
         this.saveCurrentState();
         const currentItem = this.loadedImages[this.currentImageIndex];
         const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
-        this.loadedImages.sort((a, b) => collator.compare(a.name, b.name));
+        this.loadedImages.sort(
+            (a, b) => (Number(Boolean(a.isCombined)) - Number(Boolean(b.isCombined))) || collator.compare(a.name, b.name)
+        );
 
         const newIndex = this.loadedImages.indexOf(currentItem);
         this.switchToImage(newIndex !== -1 ? newIndex : 0);
@@ -698,19 +747,47 @@ class ImageEditor {
             return;
         }
 
-        // Group 1: Images List
-        const imgGroup = document.createElement('optgroup');
-        imgGroup.label = `── Images (${this.loadedImages.length}) ──`;
+        const normalItems = [];
+        const combinedItems = [];
         this.loadedImages.forEach((imgEntry, index) => {
-            const option = document.createElement('option');
-            option.value = index.toString();
-            option.textContent = `${index + 1}. ${this.truncateFilename(imgEntry.name)}`;
-            if (index === this.currentImageIndex) {
-                option.selected = true;
+            if (imgEntry.isCombined) {
+                combinedItems.push({ imgEntry, index });
+            } else {
+                normalItems.push({ imgEntry, index });
             }
-            imgGroup.appendChild(option);
         });
-        this.imageSelectElement.appendChild(imgGroup);
+
+        // Group 1: Normal Images List
+        if (normalItems.length > 0) {
+            const imgGroup = document.createElement('optgroup');
+            imgGroup.label = `── Images (${normalItems.length}) ──`;
+            normalItems.forEach(({ imgEntry, index }, idx) => {
+                const option = document.createElement('option');
+                option.value = index.toString();
+                option.textContent = `${idx + 1}. ${this.truncateFilename(imgEntry.name)}`;
+                if (index === this.currentImageIndex) {
+                    option.selected = true;
+                }
+                imgGroup.appendChild(option);
+            });
+            this.imageSelectElement.appendChild(imgGroup);
+        }
+
+        // Group 1b: Combined Images List
+        if (combinedItems.length > 0) {
+            const combinedGroup = document.createElement('optgroup');
+            combinedGroup.label = `── Combined Images (${combinedItems.length}) ──`;
+            combinedItems.forEach(({ imgEntry, index }, idx) => {
+                const option = document.createElement('option');
+                option.value = index.toString();
+                option.textContent = `🧩 ${idx + 1}. ${this.truncateFilename(imgEntry.name)}`;
+                if (index === this.currentImageIndex) {
+                    option.selected = true;
+                }
+                combinedGroup.appendChild(option);
+            });
+            this.imageSelectElement.appendChild(combinedGroup);
+        }
 
         // Group 2: Actions & Reorder
         const actionGroup = document.createElement('optgroup');
@@ -725,6 +802,7 @@ class ImageEditor {
         };
 
         addActionOption('insert_after', '➕ แทรกภาพต่อจากนี้... (Insert)');
+        addActionOption('combine_images', '🧩 รวมภาพหลายภาพ... (Combine)');
         addActionOption('move_prev', '⬅️ ย้ายภาพนี้ไปก่อนหน้า (Move Prev)', this.currentImageIndex <= 0);
         addActionOption('move_next', '➡️ ย้ายภาพนี้ไปถัดไป (Move Next)', this.currentImageIndex >= this.loadedImages.length - 1);
         addActionOption('sort_name', '🔤 จัดเรียงชื่อไฟล์ (A-Z Sort)', this.loadedImages.length <= 1);
@@ -1444,7 +1522,7 @@ class ImageEditor {
         }
         this.updateCursorStyle();
     }
-    createFinalImageCanvas(targetWidthLandscape, targetHeightPortrait) {
+    createFinalImageCanvas(targetWidthLandscape, targetHeightPortrait, forceOpaque = null) {
         if (!this.originalImage) {
             const emptyCanvas = document.createElement('canvas');
             emptyCanvas.width = 1;
@@ -1471,11 +1549,13 @@ class ImageEditor {
                 targetWidth = originalWidth * scaleRatio;
             }
         }
+        targetWidth = Math.max(1, Math.round(targetWidth));
+        targetHeight = Math.max(1, Math.round(targetHeight));
         const tempCanvas = document.createElement('canvas');
         tempCanvas.width = targetWidth;
         tempCanvas.height = targetHeight;
         const currentImageEntry = this.loadedImages[this.currentImageIndex];
-        const shouldUseOpaqueContext = currentImageEntry?.mimeType === 'image/jpeg';
+        const shouldUseOpaqueContext = forceOpaque !== null ? forceOpaque : (currentImageEntry?.mimeType === 'image/jpeg');
         const tempCtx = tempCanvas.getContext('2d', { alpha: !shouldUseOpaqueContext });
         if (shouldUseOpaqueContext) {
             tempCtx.fillStyle = 'white';
@@ -1512,21 +1592,45 @@ class ImageEditor {
             this.showStatus("No image to save.", true);
             return;
         }
-        const tempCanvas = this.createFinalImageCanvas(this.TARGET_WIDTH_LANDSCAPE, this.TARGET_HEIGHT_PORTRAIT);
         const currentImageEntry = this.loadedImages[this.currentImageIndex];
-        const originalMimeType = currentImageEntry.mimeType;
+        const fmt = resolveSaveFormat(this.settings.saveFormat, currentImageEntry.mimeType);
+        const { targetWidthLandscape, targetHeightPortrait } = getTargetExportLimits(currentImageEntry, {
+            landscape: this.TARGET_WIDTH_LANDSCAPE,
+            portrait: this.TARGET_HEIGHT_PORTRAIT,
+            combined: this.TARGET_WIDTH_COMBINED,
+        });
+        const tempCanvas = this.createFinalImageCanvas(targetWidthLandscape, targetHeightPortrait, fmt.opaque);
         let dataURL;
         let fileExtension;
         const jpegQuality = 0.92;
-        if (originalMimeType === 'image/jpeg') {
-            dataURL = tempCanvas.toDataURL('image/jpeg', jpegQuality);
-            fileExtension = '.jpg';
-            this.showStatus(`Image saved as JPEG (resized).`, false);
+        try {
+            if (fmt.mimeType === 'image/webp') {
+                const encoded = tempCanvas.toDataURL('image/webp', this.settings.webpQuality / 100);
+                if (!encoded.startsWith('data:image/webp')) {
+                    dataURL = tempCanvas.toDataURL('image/png');
+                    fileExtension = '.png';
+                    this.showStatus("WebP encoding is not supported by this browser; saved as PNG.", false);
+                }
+                else {
+                    dataURL = encoded;
+                    fileExtension = '.webp';
+                    this.showStatus(`Image saved as WebP (quality ${this.settings.webpQuality}%).`, false);
+                }
+            }
+            else if (fmt.mimeType === 'image/jpeg') {
+                dataURL = tempCanvas.toDataURL('image/jpeg', jpegQuality);
+                fileExtension = '.jpg';
+                this.showStatus(`Image saved as JPEG (resized).`, false);
+            }
+            else {
+                dataURL = tempCanvas.toDataURL('image/png');
+                fileExtension = '.png';
+                this.showStatus("Image saved as PNG (resized).", false);
+            }
         }
-        else {
-            dataURL = tempCanvas.toDataURL('image/png');
-            fileExtension = '.png';
-            this.showStatus("Image saved as PNG (resized).", false);
+        finally {
+            tempCanvas.width = 0;
+            tempCanvas.height = 0;
         }
         const link = document.createElement('a');
         const currentName = currentImageEntry.name || 'image';
@@ -1546,20 +1650,34 @@ class ImageEditor {
             this.showStatus("Clipboard API for writing images not supported by your browser.", true, 5000);
             return;
         }
-        const tempCanvas = this.createFinalImageCanvas(this.TARGET_WIDTH_LANDSCAPE, this.TARGET_HEIGHT_PORTRAIT);
+        const currentImageEntry = this.loadedImages[this.currentImageIndex];
+        const { targetWidthLandscape, targetHeightPortrait } = getTargetExportLimits(currentImageEntry, {
+            landscape: this.TARGET_WIDTH_LANDSCAPE,
+            portrait: this.TARGET_HEIGHT_PORTRAIT,
+            combined: this.TARGET_WIDTH_COMBINED,
+        });
+        const tempCanvas = this.createFinalImageCanvas(targetWidthLandscape, targetHeightPortrait, false);
         try {
-            const blob = await new Promise(resolve => tempCanvas.toBlob(resolve, 'image/png'));
-            if (!blob) {
-                this.showStatus("Failed to create image blob for copying.", true);
-                return;
+            const res = await copyCanvasWithWebpFallback(tempCanvas, {
+                quality: this.settings.webpQuality / 100,
+            });
+            if (res.format === 'webp') {
+                this.showStatus(`Image copied as WebP (${Math.max(1, Math.round(res.size / 1024))} KB).`, false);
             }
-            const item = new ClipboardItem({ 'image/png': blob });
-            await navigator.clipboard.write([item]);
-            this.showStatus("Image copied as PNG (resized).", false);
+            else if (res.format === 'web-webp+png') {
+                this.showStatus(`Image copied as WebP + PNG fallback (${Math.max(1, Math.round(res.size / 1024))} KB WebP).`, false);
+            }
+            else {
+                this.showStatus("Image copied as PNG (browser clipboard does not support WebP directly).", false);
+            }
         }
         catch (err) {
             console.error('Copy to clipboard failed:', err);
             this.showStatus(`Failed to copy image: ${err.message}`, true, 5000);
+        }
+        finally {
+            tempCanvas.width = 0;
+            tempCanvas.height = 0;
         }
     }
     updateButtonStates() {
@@ -1593,7 +1711,7 @@ class ImageEditor {
         if (isError) {
             this.statusBar.classList.add('error');
         }
-        else if (message.includes("success") || message.includes("loaded") || message.includes("saved") || message.includes("undone") || message.includes("reset") || message.includes("applied") || message.includes("added") || message.includes("displaying") || message.includes("copied") || message.includes("cleared") || message.includes("JPEG") || message.includes("PNG")) {
+        else if (message.includes("success") || message.includes("loaded") || message.includes("saved") || message.includes("undone") || message.includes("reset") || message.includes("applied") || message.includes("added") || message.includes("displaying") || message.includes("copied") || message.includes("cleared") || message.includes("JPEG") || message.includes("PNG") || message.includes("WebP") || message.includes("Created combined")) {
             this.statusBar.classList.add('success');
         }
         else {
@@ -1622,6 +1740,8 @@ class ImageEditor {
         this.circleFillColorBInput.value = this.settings.circleFillColorB;
         this.circleOutlineColorInput.value = this.settings.circleOutlineColor;
         this.fontFamilyInput.value = this.settings.fontFamily;
+        if (this.saveFormatSelect) this.saveFormatSelect.value = this.settings.saveFormat;
+        if (this.webpQualityInput) this.webpQualityInput.value = this.settings.webpQuality.toString();
         this.settingsModal.style.display = 'flex';
         this.settingsModal.setAttribute('aria-hidden', 'false');
         this.fontSizeInput.focus();
@@ -1639,6 +1759,12 @@ class ImageEditor {
             this.circleRadiusInput.value = this.settings.circleRadius.toString();
             return;
         }
+        const newWebpQuality = parseWebpQuality(this.webpQualityInput ? this.webpQualityInput.value : this.settings.webpQuality);
+        if (newWebpQuality === null) {
+            this.showStatus("WebP quality must be an integer between 1 and 100.", true);
+            if (this.webpQualityInput) this.webpQualityInput.value = this.settings.webpQuality.toString();
+            return;
+        }
         this.settings.fontSize = newFontSize;
         this.settings.circleRadius = newRadius;
         this.settings.fontColor = this.fontColorInput.value;
@@ -1646,6 +1772,9 @@ class ImageEditor {
         this.settings.circleFillColorB = this.circleFillColorBInput.value;
         this.settings.circleOutlineColor = this.circleOutlineColorInput.value;
         this.settings.fontFamily = this.fontFamilyInput.value || "Arial";
+        const selectedFormat = this.saveFormatSelect?.value;
+        this.settings.saveFormat = ['auto', 'webp', 'png', 'jpeg'].includes(selectedFormat) ? selectedFormat : 'auto';
+        this.settings.webpQuality = newWebpQuality;
         if (this.originalImage && this.history.length > 0) {
             this.saveStateForUndo();
             this.redoStack = [];
@@ -1674,6 +1803,10 @@ class ImageEditor {
                 const parsed = JSON.parse(savedSettings);
                 if (parsed && typeof parsed === 'object') {
                     this.settings = { ...this.settings, ...parsed };
+                    if (!['auto', 'webp', 'png', 'jpeg'].includes(this.settings.saveFormat)) {
+                        this.settings.saveFormat = 'auto';
+                    }
+                    this.settings.webpQuality = parseWebpQuality(this.settings.webpQuality) ?? 90;
                 }
             }
             catch (e) {
@@ -1688,6 +1821,8 @@ class ImageEditor {
         this.circleFillColorBInput.value = this.settings.circleFillColorB;
         this.circleOutlineColorInput.value = this.settings.circleOutlineColor;
         this.fontFamilyInput.value = this.settings.fontFamily;
+        if (this.saveFormatSelect) this.saveFormatSelect.value = this.settings.saveFormat;
+        if (this.webpQualityInput) this.webpQualityInput.value = this.settings.webpQuality.toString();
     }
     // --- Custom Confirm Modal Logic ---
     openConfirmModal(message, onConfirm) {

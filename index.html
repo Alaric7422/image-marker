@@ -91,9 +91,12 @@
         }
 
         .toolbar select {
+            justify-content: flex-start;
+            overflow: hidden;
             padding: 2px 3px;
+            width: 100px;
             min-width: 80px;
-            max-width: 80px;
+            max-width: 100px;
             text-overflow: ellipsis;
         }
 
@@ -281,7 +284,8 @@
 
         .modal-content .setting-item input[type="number"],
         .modal-content .setting-item input[type="color"],
-        .modal-content .setting-item input[type="text"] {
+        .modal-content .setting-item input[type="text"],
+        .modal-content .setting-item select {
             flex-basis: 42%;
             padding: 4px 6px;
             background-color: var(--input-bg);
@@ -353,6 +357,157 @@
         .pdf-dialog progress { width: 100%; margin-top: 12px; }
         .pdf-dialog .pdf-error { color: #fca5a5; }
 
+        .combine-dialog {
+            background: var(--modal-bg);
+            color: var(--text-color);
+            border: 1px solid var(--input-border);
+            border-radius: 8px;
+            padding: 18px;
+            width: min(620px, 95vw);
+            max-height: 90vh;
+            overflow-y: auto;
+        }
+        .combine-dialog::backdrop { background: rgba(0, 0, 0, 0.65); }
+        .combine-dialog h2 { margin: 0 0 12px; font-size: 18px; border-bottom: 1px solid var(--input-border); padding-bottom: 6px; }
+        .combine-section { margin-bottom: 12px; }
+        .combine-label { display: block; font-size: 12px; color: #9ca3af; margin-bottom: 6px; }
+        .combine-presets { display: flex; flex-wrap: wrap; gap: 6px; }
+        .combine-preset-btn {
+            background: var(--button-bg);
+            color: var(--button-fg);
+            border: 1px solid var(--input-border);
+            border-radius: 4px;
+            padding: 4px 10px;
+            font-size: 12px;
+            cursor: pointer;
+        }
+        .combine-preset-btn:hover { background: var(--button-hover-bg); }
+        .combine-preset-btn.active-preset {
+            background: var(--button-mode-active-bg);
+            border-color: #60a5fa;
+            color: #ffffff;
+            font-weight: 600;
+        }
+        .combine-controls-row {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 10px;
+            align-items: flex-end;
+            margin-bottom: 12px;
+        }
+        .combine-field {
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+            font-size: 12px;
+            flex: 1 1 110px;
+        }
+        .combine-field-name { flex: 2 1 180px; }
+        .combine-field-action { flex: 0 0 auto; }
+        .combine-field input,
+        .combine-field select {
+            padding: 6px 8px;
+            background: var(--input-bg);
+            color: var(--text-color);
+            border: 1px solid var(--input-border);
+            border-radius: 4px;
+            font-size: 12.5px;
+        }
+        .combine-field input[type="color"] {
+            padding: 2px;
+            height: 31px;
+            width: 100%;
+            cursor: pointer;
+        }
+        .combine-field-action button {
+            background: var(--button-bg);
+            color: var(--button-fg);
+            border: 1px solid var(--input-border);
+            border-radius: 4px;
+            padding: 6px 10px;
+            font-size: 12px;
+            cursor: pointer;
+            height: 31px;
+        }
+        .combine-field-action button:hover { background: var(--button-hover-bg); }
+        .combine-slots-grid {
+            display: grid;
+            gap: 8px;
+            overflow-x: auto;
+            padding-bottom: 2px;
+        }
+        .combine-slot-card {
+            background: var(--toolbar-bg);
+            border: 1px solid var(--input-border);
+            border-radius: 5px;
+            padding: 7px;
+            display: flex;
+            flex-direction: column;
+            gap: 5px;
+            min-width: 0;
+        }
+        .combine-slot-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 4px;
+        }
+        .combine-slot-title { font-size: 11.5px; font-weight: 600; color: #d1d5db; }
+        .combine-slot-actions { display: flex; gap: 3px; }
+        .combine-slot-actions button {
+            background: var(--button-bg);
+            color: var(--button-fg);
+            border: 1px solid var(--input-border);
+            border-radius: 3px;
+            padding: 1px 5px;
+            font-size: 10.5px;
+            cursor: pointer;
+        }
+        .combine-slot-actions button:disabled { opacity: 0.45; cursor: not-allowed; }
+        .combine-slot-select {
+            width: 100%;
+            padding: 4px 5px;
+            background: var(--input-bg);
+            color: var(--text-color);
+            border: 1px solid var(--input-border);
+            border-radius: 4px;
+            font-size: 11.5px;
+        }
+        .combine-slot-dims { font-size: 10.5px; color: #9ca3af; }
+        .combine-preview-wrap {
+            background: var(--canvas-bg);
+            border: 1px solid var(--input-border);
+            border-radius: 6px;
+            padding: 10px;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 6px;
+            margin-bottom: 8px;
+        }
+        #combinePreviewCanvas {
+            max-width: 100%;
+            height: auto;
+            display: block;
+            border-radius: 2px;
+        }
+        .combine-preview-info {
+            margin: 0;
+            font-size: 11.5px;
+            color: #d1d5db;
+        }
+        .combine-dialog .pdf-error { color: #fca5a5; font-size: 12px; margin: 4px 0; min-height: 16px; }
+        .combine-dialog .modal-buttons button[type="submit"] {
+            background: var(--button-mode-active-bg);
+            border-color: #60a5fa;
+            color: #ffffff;
+            font-weight: 600;
+        }
+        .combine-dialog .modal-buttons button[type="submit"]:disabled {
+            opacity: 0.5;
+            cursor: not-allowed;
+        }
+
         /* Responsive Breakpoints */
         @media (max-width: 768px) {
             .toolbar {
@@ -400,6 +555,7 @@
             }
 
             .toolbar select {
+                width: 70px;
                 max-width: 70px;
                 min-width: 70px;
                 font-size: 9.5px;
@@ -484,6 +640,19 @@
                 <label for="fontFamilyInput">Font Family:</label>
                 <input type="text" id="fontFamilyInput" value="Arial">
             </div>
+            <div class="setting-item">
+                <label for="saveFormatSelect">Save Format:</label>
+                <select id="saveFormatSelect">
+                    <option value="auto">Auto (PNG / JPEG)</option>
+                    <option value="webp">WebP (.webp)</option>
+                    <option value="png">PNG (.png)</option>
+                    <option value="jpeg">JPEG (.jpg)</option>
+                </select>
+            </div>
+            <div class="setting-item">
+                <label for="webpQualityInput">WebP Quality (%):</label>
+                <input type="number" id="webpQualityInput" min="1" max="100" value="90">
+            </div>
             <div class="modal-buttons">
                 <button id="cancelSettingsBtn" aria-label="Cancel settings changes">Cancel</button>
                 <button id="saveSettingsBtn" aria-label="Save settings changes">Save & Close</button>
@@ -523,6 +692,69 @@
         <progress id="pdfImportProgress" aria-label="PDF conversion progress"></progress>
         <p id="pdfImportStatus" role="status" aria-live="polite">Opening PDF…</p>
         <div class="modal-buttons"><button id="pdfImportCancelBtn" type="button">Cancel PDF</button></div>
+    </dialog>
+
+    <dialog id="combineImagesDialog" class="combine-dialog" aria-labelledby="combineDialogTitle">
+        <h2 id="combineDialogTitle">Combine Images</h2>
+        <form id="combineForm">
+            <div class="combine-section">
+                <span class="combine-label">Grid Preset</span>
+                <div id="combinePresets" class="combine-presets" role="group" aria-label="Grid layout presets">
+                    <button type="button" class="combine-preset-btn" data-cols="1" data-rows="1">1×1</button>
+                    <button type="button" class="combine-preset-btn" data-cols="2" data-rows="1">2×1</button>
+                    <button type="button" class="combine-preset-btn" data-cols="1" data-rows="2">1×2</button>
+                    <button type="button" class="combine-preset-btn" data-cols="2" data-rows="2">2×2</button>
+                    <button type="button" class="combine-preset-btn" data-cols="3" data-rows="1">3×1</button>
+                    <button type="button" class="combine-preset-btn" data-cols="1" data-rows="3">1×3</button>
+                    <button type="button" class="combine-preset-btn" data-cols="3" data-rows="2">3×2</button>
+                </div>
+            </div>
+
+            <div class="combine-controls-row">
+                <label class="combine-field">
+                    <span>Columns (1–6)</span>
+                    <input id="combineColsInput" type="number" min="1" max="6" value="2">
+                </label>
+                <label class="combine-field">
+                    <span>Rows (1–6)</span>
+                    <input id="combineRowsInput" type="number" min="1" max="6" value="1">
+                </label>
+                <div class="combine-field combine-field-action">
+                    <button id="combineAutoFillBtn" type="button">Fill from current</button>
+                </div>
+            </div>
+
+            <div class="combine-section">
+                <span class="combine-label">Image Slots</span>
+                <div id="combineSlotsGrid" class="combine-slots-grid"></div>
+            </div>
+
+            <div class="combine-controls-row">
+                <label class="combine-field">
+                    <span>Gap (px)</span>
+                    <input id="combineGapInput" type="number" min="0" max="200" value="10">
+                </label>
+                <label class="combine-field">
+                    <span>Gap Color</span>
+                    <input id="combineBgColorInput" type="color" value="#ffffff">
+                </label>
+                <label class="combine-field combine-field-name">
+                    <span>Output Name</span>
+                    <input id="combineNameInput" type="text" placeholder="Combined_2x1_1">
+                </label>
+            </div>
+
+            <div class="combine-preview-wrap">
+                <canvas id="combinePreviewCanvas"></canvas>
+                <p id="combinePreviewInfo" class="combine-preview-info"></p>
+            </div>
+
+            <p id="combineError" class="pdf-error" role="alert"></p>
+            <div class="modal-buttons">
+                <button id="combineCancelBtn" type="button">Cancel</button>
+                <button id="combineConfirmBtn" type="submit">Create Combined Image</button>
+            </div>
+        </form>
     </dialog>
     <script type="module" src="index.js"></script>
 </body>
