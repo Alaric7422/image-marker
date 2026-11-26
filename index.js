@@ -48,6 +48,8 @@ class ImageEditor {
     filenameDisplay;
     dimensionsDisplay;
     canvasDropArea;
+    dragOutLeftHandle;
+    dragOutRightHandle;
     // Settings Modal Elements
     settingsModal;
     fontSizeInput;
@@ -98,6 +100,10 @@ class ImageEditor {
     isDraggingOut = false;
     suppressNextClick = false;
     preparedDragPayload = null;
+    dragExportCache = null;
+    dragExportDirty = true;
+    dragWarmupTimer = null;
+    dragWarmupIdleId = null;
     settings = {
         fontFamily: "Arial",
         fontSize: 40,
@@ -145,6 +151,8 @@ class ImageEditor {
         this.filenameDisplay = document.getElementById('filename-display');
         this.dimensionsDisplay = document.getElementById('dimensions-display');
         this.canvasDropArea = document.getElementById('canvasDropArea');
+        this.dragOutLeftHandle = document.getElementById('dragOutLeftHandle');
+        this.dragOutRightHandle = document.getElementById('dragOutRightHandle');
         // Status Bar
         this.statusBar = document.getElementById('statusBar');
         // Settings Modal
@@ -208,6 +216,18 @@ class ImageEditor {
         this.canvas.addEventListener('mouseleave', () => this.handleCanvasMouseLeave());
         this.canvas.addEventListener('dragstart', (e) => this.handleCanvasDragStart(e));
         this.canvas.addEventListener('dragend', (e) => this.handleCanvasDragEnd(e));
+        for (const handle of [this.dragOutLeftHandle, this.dragOutRightHandle].filter(Boolean)) {
+            handle.addEventListener('pointerenter', () => {
+                if (this.dragExportDirty) this.warmDragExportCache();
+            });
+            handle.addEventListener('mousedown', (e) => {
+                e.stopPropagation();
+                if (this.dragExportDirty) this.warmDragExportCache();
+            });
+            handle.addEventListener('click', (e) => e.stopPropagation());
+            handle.addEventListener('dragstart', (e) => this.handleDragHandleDragStart(e));
+            handle.addEventListener('dragend', (e) => this.handleDragHandleDragEnd(e));
+        }
         this.canvas.addEventListener('contextmenu', (e) => this.handleContextMenu(e)); // Right click to delete marker
         // Canvas Touch Events
         this.canvas.addEventListener('touchstart', (e) => this.handleTouchStart(e), { passive: false });
@@ -601,6 +621,7 @@ class ImageEditor {
         this.updateButtonStates();
         this.updateCursorStyle();
         this.updateImageDropdown(); // New: ensure dropdown reflects change
+        this.invalidateDragExportCache(true);
     }
     saveCurrentState() {
         if (this.currentImageIndex !== -1 && this.currentImageIndex < this.loadedImages.length && this.loadedImages[this.currentImageIndex]) {
@@ -868,6 +889,7 @@ class ImageEditor {
         this.setDrawingMode(null);
         this.updateButtonStates();
         this.updateImageDropdown(); // Ensure dropdown reflects empty state
+        this.invalidateDragExportCache(false);
     }
     confirmAndClearAllImages() {
         if (this.loadedImages.length === 0) {
@@ -998,6 +1020,7 @@ class ImageEditor {
         this.history.push(marker);
         this.redrawCanvas();
         this.updateButtonStates();
+        this.invalidateDragExportCache(true);
         this.showStatus(`Placed Mode ${marker.mode} #${marker.number}.`, false, 1500);
     }
     deleteMarker(index) {
@@ -1013,6 +1036,7 @@ class ImageEditor {
         this.redrawCanvas();
         this.updateButtonStates();
         this.updateCursorStyle();
+        this.invalidateDragExportCache(true);
         this.showStatus(`Deleted Mode ${removed.mode} #${removed.number}. Auto-renumbered.`, false, 2000);
     }
     renumberMarkers() {
@@ -1045,6 +1069,7 @@ class ImageEditor {
         this.redrawCanvas();
         this.updateButtonStates();
         this.updateCursorStyle();
+        this.invalidateDragExportCache(true);
         this.showStatus("Undone.", false, 1500);
     }
     redoLastAction() {
@@ -1063,6 +1088,7 @@ class ImageEditor {
         this.redrawCanvas();
         this.updateButtonStates();
         this.updateCursorStyle();
+        this.invalidateDragExportCache(true);
         this.showStatus("Redone.", false, 1500);
     }
     getMarkerIndexAtScreenPoint(screenX, screenY) {
@@ -1196,6 +1222,127 @@ class ImageEditor {
         const blobUrl = URL.createObjectURL(blob);
         return { ...artifact, blobUrl };
     }
+    clearDragWarmupTimers() {
+        if (this.dragWarmupTimer) {
+            clearTimeout(this.dragWarmupTimer);
+            this.dragWarmupTimer = null;
+        }
+        if (this.dragWarmupIdleId !== null && typeof window.cancelIdleCallback === 'function') {
+            window.cancelIdleCallback(this.dragWarmupIdleId);
+            this.dragWarmupIdleId = null;
+        }
+    }
+    updateDragHandlesUI() {
+        const handles = [this.dragOutLeftHandle, this.dragOutRightHandle].filter(Boolean);
+        if (handles.length === 0) return;
+        const hasImage = Boolean(this.originalImage && this.currentImageIndex >= 0 && this.loadedImages[this.currentImageIndex]);
+        if (!hasImage) {
+            for (const h of handles) {
+                h.hidden = true;
+            }
+            return;
+        }
+        const entry = this.loadedImages[this.currentImageIndex];
+        const fmt = resolveSaveFormat(this.settings.saveFormat, entry.mimeType);
+        const badgeLabel = this.dragExportCache ? this.dragExportCache.label : fmt.label;
+        const displayBadge = badgeLabel === 'JPEG' ? 'JPG' : badgeLabel;
+        const text = `📤 ${displayBadge}`;
+        const tooltip = this.dragExportCache
+            ? `Drag image out (${this.dragExportCache.filename} · ${this.dragExportCache.label} · ${this.dragExportCache.sizeLabel})`
+            : `Drag image out (${fmt.label})`;
+        for (const h of handles) {
+            h.hidden = false;
+            h.textContent = text;
+            h.title = tooltip;
+        }
+    }
+    invalidateDragExportCache(scheduleWarmup = true) {
+        this.clearDragWarmupTimers();
+        this.dragExportDirty = true;
+        if (this.dragExportCache) {
+            const old = this.dragExportCache;
+            this.dragExportCache = null;
+            if (old.blobUrl && old !== this.preparedDragPayload) {
+                if (old.wasDragged) {
+                    this.scheduleRevokeBlobUrl(old.blobUrl);
+                }
+                else {
+                    try { URL.revokeObjectURL(old.blobUrl); } catch { }
+                }
+            }
+        }
+        this.updateDragHandlesUI();
+        if (scheduleWarmup && this.originalImage) {
+            this.dragWarmupTimer = window.setTimeout(() => {
+                this.dragWarmupTimer = null;
+                if (!this.originalImage || !this.dragExportDirty) return;
+                if (typeof window.requestIdleCallback === 'function') {
+                    this.dragWarmupIdleId = window.requestIdleCallback(() => {
+                        this.dragWarmupIdleId = null;
+                        if (this.originalImage && this.dragExportDirty) {
+                            this.warmDragExportCache();
+                        }
+                    }, { timeout: 300 });
+                }
+                else {
+                    this.warmDragExportCache();
+                }
+            }, 120);
+        }
+    }
+    warmDragExportCache() {
+        if (!this.originalImage) return null;
+        if (!this.dragExportDirty && this.dragExportCache) {
+            return this.dragExportCache;
+        }
+        this.clearDragWarmupTimers();
+        const payload = this.prepareDragOutPayload();
+        payload.dragData = buildDragOutData(payload);
+        payload.wasDragged = false;
+        this.dragExportCache = payload;
+        this.dragExportDirty = false;
+        this.updateDragHandlesUI();
+        return payload;
+    }
+    handleDragHandleDragStart(event) {
+        event.stopPropagation();
+        if (!this.originalImage) {
+            event.preventDefault();
+            return;
+        }
+        const payload = this.warmDragExportCache();
+        if (!payload) {
+            event.preventDefault();
+            return;
+        }
+        payload.wasDragged = true;
+        this.preparedDragPayload = payload;
+        this.isDraggingOut = true;
+        this.isPanning = false;
+        this.dragOccurred = true;
+        if (event.dataTransfer) {
+            event.dataTransfer.effectAllowed = 'copy';
+            populateDragDataTransfer(event.dataTransfer, payload.dragData);
+        }
+        this.showStatus(`Dragging ${payload.filename} (${payload.label}, ${payload.sizeLabel})...`, false, 0);
+    }
+    handleDragHandleDragEnd(event) {
+        event.stopPropagation();
+        const payload = this.preparedDragPayload;
+        this.isDraggingOut = false;
+        this.preparedDragPayload = null;
+        if (payload) {
+            if (payload !== this.dragExportCache) {
+                this.scheduleRevokeBlobUrl(payload.blobUrl);
+            }
+            if (event.dataTransfer?.dropEffect && event.dataTransfer.dropEffect !== 'none') {
+                this.showStatus(`Dragged out ${payload.filename} (${payload.label}, ${payload.sizeLabel}).`, false, 2500);
+            }
+            else {
+                this.showStatus("Drag cancelled.", false, 2500);
+            }
+        }
+    }
     handleMouseDown(event) {
         if (event.pointerType !== undefined && event.pointerType !== 'mouse')
             return;
@@ -1229,10 +1376,10 @@ class ImageEditor {
         else if (event.button === 0) { // Left mouse button: quick click marks, immediate move pans, >=400ms hold readies drag-out
             this.clearDragHoldTimer();
             this.resetDragOutReadyVisuals();
-            if (this.preparedDragPayload?.blobUrl) {
+            if (this.preparedDragPayload && this.preparedDragPayload !== this.dragExportCache && this.preparedDragPayload.blobUrl) {
                 try { URL.revokeObjectURL(this.preparedDragPayload.blobUrl); } catch { }
-                this.preparedDragPayload = null;
             }
+            this.preparedDragPayload = null;
             this.leftButtonDown = true;
             this.isPanning = false;
             this.isReadyToDragOut = false;
@@ -1247,7 +1394,8 @@ class ImageEditor {
                         return;
                     }
                     try {
-                        const payload = this.prepareDragOutPayload();
+                        const payload = this.warmDragExportCache();
+                        if (!payload) return;
                         this.preparedDragPayload = payload;
                         this.isReadyToDragOut = true;
                         this.suppressNextClick = true;
@@ -1327,12 +1475,16 @@ class ImageEditor {
             }
             return;
         }
+        this.preparedDragPayload.wasDragged = true;
         this.isDraggingOut = true;
         this.isPanning = false;
         this.dragOccurred = true;
         if (event.dataTransfer) {
             event.dataTransfer.effectAllowed = 'copy';
-            populateDragDataTransfer(event.dataTransfer, buildDragOutData(this.preparedDragPayload));
+            populateDragDataTransfer(
+                event.dataTransfer,
+                this.preparedDragPayload.dragData || buildDragOutData(this.preparedDragPayload)
+            );
         }
         this.showStatus(
             `Dragging ${this.preparedDragPayload.filename} (${this.preparedDragPayload.label}, ${this.preparedDragPayload.sizeLabel})...`,
@@ -1352,7 +1504,9 @@ class ImageEditor {
         window.setTimeout(() => { this.suppressNextClick = false; }, 0);
         this.updateCursorStyle();
         if (payload) {
-            this.scheduleRevokeBlobUrl(payload.blobUrl);
+            if (payload !== this.dragExportCache) {
+                this.scheduleRevokeBlobUrl(payload.blobUrl);
+            }
             if (event.dataTransfer?.dropEffect && event.dataTransfer.dropEffect !== 'none') {
                 this.showStatus(`Dragged out ${payload.filename} (${payload.label}, ${payload.sizeLabel}).`, false, 2500);
             }
@@ -1368,7 +1522,9 @@ class ImageEditor {
         this.clearDragHoldTimer();
         this.resetDragOutReadyVisuals();
         if (this.isReadyToDragOut && this.preparedDragPayload) {
-            try { URL.revokeObjectURL(this.preparedDragPayload.blobUrl); } catch { }
+            if (this.preparedDragPayload !== this.dragExportCache) {
+                try { URL.revokeObjectURL(this.preparedDragPayload.blobUrl); } catch { }
+            }
             this.preparedDragPayload = null;
             this.isReadyToDragOut = false;
             this.showStatus("Drag cancelled.", false, 1500);
@@ -1963,6 +2119,9 @@ class ImageEditor {
         }
         else {
             this.showStatus("Settings saved.", false);
+        }
+        if (this.originalImage) {
+            this.invalidateDragExportCache(true);
         }
         localStorage.setItem('imageEditorSettings', JSON.stringify(this.settings));
         this.closeSettingsModal();

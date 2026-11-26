@@ -229,3 +229,45 @@ test('hold-to-drag prepares WebP drag-out payload in Mode A without placing stra
     expect(dragPayload['text/uri-list']).toMatch(/^data:image\/webp;base64,/);
     expect(dragPayload['text/plain']).toBeUndefined();
 });
+
+test('bottom-left and bottom-right corner handles drag immediately with zero hold delay', async ({ page }) => {
+    await expect(page.locator('#dragOutLeftHandle')).toBeHidden();
+    await expect(page.locator('#dragOutRightHandle')).toBeHidden();
+
+    const img = await makePngFile(page, 'corners.png', 300, 200, '#3377bb');
+    await page.locator('#loadImageInput').setInputFiles([img]);
+
+    await expect(page.locator('#dragOutLeftHandle')).toBeVisible();
+    await expect(page.locator('#dragOutRightHandle')).toBeVisible();
+    await expect(page.locator('#dragOutLeftHandle')).toHaveText('📤 PNG');
+    await expect(page.locator('#dragOutRightHandle')).toHaveText('📤 PNG');
+
+    await page.locator('#imageSelect').selectOption('action:settings');
+    await page.locator('#saveFormatSelect').selectOption('webp');
+    await page.locator('#webpQualityInput').fill('80');
+    await page.locator('#saveSettingsBtn').click();
+
+    await expect(page.locator('#dragOutLeftHandle')).toHaveText('📤 WebP');
+    await expect(page.locator('#dragOutRightHandle')).toHaveText('📤 WebP');
+
+    for (const selector of ['#dragOutLeftHandle', '#dragOutRightHandle']) {
+        const store = await page.evaluate(sel => {
+            const el = document.querySelector(sel);
+            const captured = {};
+            const dt = new DataTransfer();
+            const origSetData = dt.setData.bind(dt);
+            dt.setData = (k, v) => {
+                captured[k] = v;
+                try { origSetData(k, v); } catch { }
+            };
+            el.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt }));
+            el.dispatchEvent(new DragEvent('dragend', { bubbles: true, cancelable: true, dataTransfer: dt }));
+            return captured;
+        }, selector);
+
+        expect(store['DownloadURL']).toMatch(/^image\/webp:corners_numbered\.webp:blob:/);
+        expect(store['text/html']).toMatch(/^<img src="data:image\/webp;base64,/);
+        expect(store['text/uri-list']).toMatch(/^data:image\/webp;base64,/);
+        expect(store['text/plain']).toBeUndefined();
+    }
+});

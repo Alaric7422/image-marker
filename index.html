@@ -177,6 +177,58 @@
             cursor: copy !important;
         }
 
+        .drag-out-handle {
+            position: absolute;
+            bottom: 10px;
+            z-index: 5;
+            background: rgba(28, 29, 31, 0.84);
+            border: 1px solid var(--input-border);
+            color: var(--button-fg);
+            border-radius: 999px;
+            padding: 4px 10px;
+            font-size: 11px;
+            font-weight: 500;
+            line-height: 1.2;
+            cursor: grab;
+            user-select: none;
+            -webkit-user-select: none;
+            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.4);
+            transition: background-color 0.15s ease, border-color 0.15s ease, transform 0.08s ease;
+            white-space: nowrap;
+        }
+
+        .drag-out-handle:hover {
+            border-color: #60a5fa;
+            background: rgba(48, 51, 54, 0.96);
+        }
+
+        .drag-out-handle:active {
+            cursor: grabbing;
+            transform: scale(0.97);
+        }
+
+        .drag-out-handle[hidden] {
+            display: none;
+        }
+
+        .drag-out-handle-left {
+            left: 10px;
+        }
+
+        .drag-out-handle-right {
+            right: 10px;
+        }
+
+        @media (max-width: 768px) {
+            .drag-out-handle {
+                bottom: 8px;
+                padding: 3px 8px;
+                font-size: 10px;
+            }
+            .drag-out-handle-left { left: 8px; }
+            .drag-out-handle-right { right: 8px; }
+        }
+
         .status-bar-flex-container {
             display: flex;
             justify-content: space-between;
@@ -607,6 +659,8 @@
 
     <div class="canvas-container" id="canvasDropArea">
         <canvas id="imageCanvas" draggable="true"></canvas>
+        <div id="dragOutLeftHandle" class="drag-out-handle drag-out-handle-left" role="button" tabindex="0" draggable="true" hidden>📤 PNG</div>
+        <div id="dragOutRightHandle" class="drag-out-handle drag-out-handle-right" role="button" tabindex="0" draggable="true" hidden>📤 PNG</div>
     </div>
 
     <div class="status-bar-flex-container">
