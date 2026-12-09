@@ -1,9 +1,13 @@
 
 import { openCombineDialog } from './combine-images.js';
 import {
+    DEFAULT_WEBP_QUALITY,
+    DEFAULT_JPEG_QUALITY,
     getTargetExportLimits,
     resolveSaveFormat,
     parseWebpQuality,
+    canPassthroughOriginal,
+    encodeCanvasLossy,
     copyCanvasAsPng,
     formatFileSize,
     estimateDataUrlBytes,
@@ -11,6 +15,8 @@ import {
     dataUrlToBlob,
     buildDragOutData,
     populateDragDataTransfer,
+    inferImageMimeType,
+    formatCanvasFont,
 } from './export-utils.js';
 
 // @ts-nocheck
@@ -104,6 +110,7 @@ class ImageEditor {
     dragExportDirty = true;
     dragWarmupTimer = null;
     dragWarmupIdleId = null;
+    dprAbortController = null;
     settings = {
         fontFamily: "Arial",
         fontSize: 40,
@@ -113,7 +120,7 @@ class ImageEditor {
         circleFillColorB: "#FF0000",
         circleOutlineColor: "#000000",
         saveFormat: "auto",
-        webpQuality: 90,
+        webpQuality: DEFAULT_WEBP_QUALITY,
     };
     statusTimeout = null;
     MAX_FILENAME_DISPLAY_LENGTH = 30;
@@ -273,6 +280,14 @@ class ImageEditor {
                 this.updateCursorStyle();
             }
         });
+        window.addEventListener('blur', () => {
+            this.isSpacePressed = false;
+            this.isPanning = false;
+            this.leftButtonDown = false;
+            this.dragHoldStart = null;
+            this.clearDragHoldTimer();
+            this.updateCursorStyle();
+        });
     }
     isNativeDialogOpen() {
         return Boolean(
@@ -280,8 +295,15 @@ class ImageEditor {
             document.getElementById('combineImagesDialog')?.open
         );
     }
+    isAnyModalOpen() {
+        return Boolean(
+            this.isNativeDialogOpen() ||
+            this.settingsModal?.style.display === 'flex' ||
+            this.confirmModal?.style.display === 'flex'
+        );
+    }
     handleKeyboardShortcuts(e) {
-        if (this.isNativeDialogOpen()) return;
+        if (this.isAnyModalOpen()) return;
         if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLSelectElement) {
             return;
         }
@@ -393,8 +415,17 @@ class ImageEditor {
         this.canvas.style.width = `${this.displayWidth}px`;
         this.canvas.style.height = `${this.displayHeight}px`;
 
+        if (this.dprAbortController) {
+            this.dprAbortController.abort();
+            this.dprAbortController = null;
+        }
         if (window.matchMedia) {
-            window.matchMedia(`(resolution: ${this.dpr}dppx)`).addEventListener('change', () => this.resizeCanvas(), { once: true });
+            this.dprAbortController = new AbortController();
+            window.matchMedia(`(resolution: ${this.dpr}dppx)`).addEventListener(
+                'change',
+                () => this.resizeCanvas(),
+                { once: true, signal: this.dprAbortController.signal }
+            );
         }
 
         if (this.originalImage) {
@@ -424,7 +455,8 @@ class ImageEditor {
                     else entries.push(...pages.map(page => this.createImageEntry(page)));
                     continue;
                 }
-                if (!file.type.startsWith('image/')) throw new Error('Unsupported file type. Choose images or PDFs.');
+                const mimeType = inferImageMimeType(file);
+                if (!mimeType) throw new Error('Unsupported file type. Choose images or PDFs.');
                 const image = await new Promise((resolve, reject) => {
                     const reader = new FileReader();
                     reader.onload = (e_reader) => {
@@ -436,7 +468,15 @@ class ImageEditor {
                     reader.onerror = () => reject(new Error('Could not read this file.'));
                     reader.readAsDataURL(file);
                 });
-                entries.push(this.createImageEntry({ file, name: file.name, image, mimeType: file.type }));
+                const originalDataUrl = typeof image.src === 'string' && image.src.startsWith('data:') ? image.src : null;
+                entries.push(this.createImageEntry({
+                    file,
+                    name: file.name,
+                    image,
+                    mimeType,
+                    originalDataUrl,
+                    originalSize: typeof file.size === 'number' ? file.size : null,
+                }));
             } catch (err) {
                 errors.push(`${file.name}: ${err.message}`);
             }
@@ -507,7 +547,7 @@ class ImageEditor {
         if (files.length) await this.importFiles(files);
     }
     async handleNativePaste(event) {
-        if (this.isNativeDialogOpen()) return;
+        if (this.isAnyModalOpen()) return;
         if (!event.clipboardData)
             return;
         if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) {
@@ -559,6 +599,7 @@ class ImageEditor {
         reader.onload = (e) => {
             const img = new Image();
             img.onload = () => {
+                const originalDataUrl = typeof img.src === 'string' && img.src.startsWith('data:') ? img.src : null;
                 const newImageEntry = {
                     file: file,
                     name: displayName,
@@ -568,7 +609,9 @@ class ImageEditor {
                     redoStack: [],
                     counterA: 1,
                     counterB: 1,
-                    mimeType: file.type // Store mimeType from pasted/blob file
+                    mimeType: file.type, // Store mimeType from pasted/blob file
+                    originalDataUrl,
+                    originalSize: typeof file.size === 'number' ? file.size : null,
                 };
                 const wasImageListEmpty = this.loadedImages.length === 0;
                 if (wasImageListEmpty) {
@@ -1010,7 +1053,8 @@ class ImageEditor {
             y: originalY,
             number: number,
             mode: this.drawingMode,
-            font: `${this.settings.fontSize}px ${this.settings.fontFamily}`,
+            font: formatCanvasFont(this.settings.fontSize, this.settings.fontFamily),
+            fontFamily: this.settings.fontFamily,
             fontSize: this.settings.fontSize,
             fontColor: this.settings.fontColor,
             circleRadius: this.settings.circleRadius,
@@ -1167,7 +1211,7 @@ class ImageEditor {
             this.ctx.lineWidth = Math.max(0.5, (marker.circleRadius * 0.05) * this.zoomLevel);
             this.ctx.stroke();
             this.ctx.fillStyle = marker.fontColor;
-            this.ctx.font = `${Math.max(1, fontSize)}px ${marker.font.split(' ').pop() || this.settings.fontFamily}`;
+            this.ctx.font = formatCanvasFont(fontSize, marker.fontFamily || this.settings.fontFamily);
             this.ctx.textAlign = 'center';
             this.ctx.textBaseline = 'middle';
             this.ctx.fillText(marker.number.toString(), markerCanvasX, markerCanvasY);
@@ -1459,8 +1503,17 @@ class ImageEditor {
             return;
         }
         this.clearDragHoldTimer();
+        let needsUpdate = false;
+        if (this.hoveredMarkerIndex !== -1) {
+            this.hoveredMarkerIndex = -1;
+            this.redrawCanvas();
+            needsUpdate = true;
+        }
         if (this.isPanning) {
             this.isPanning = false;
+            needsUpdate = true;
+        }
+        if (needsUpdate) {
             this.updateCursorStyle();
         }
     }
@@ -1683,6 +1736,9 @@ class ImageEditor {
             const dxDist = t1.clientX - t2.clientX;
             const dyDist = t1.clientY - t2.clientY;
             const newDistance = Math.sqrt(dxDist * dxDist + dyDist * dyDist);
+            if (!this.initialPinchState.distance || this.initialPinchState.distance <= 0 || newDistance <= 0) {
+                return;
+            }
             const zoomFactor = newDistance / this.initialPinchState.distance;
             const oldZoomLevelFromPinchStart = this.initialPinchState.zoomLevel;
             this.calculateMinZoom();
@@ -1895,7 +1951,6 @@ class ImageEditor {
             const circleRadius = marker.circleRadius * scaleRatio;
             const fontSize = marker.fontSize * scaleRatio;
             const lineWidth = Math.max(1, (marker.circleRadius * 0.05) * scaleRatio);
-            const fontFamily = marker.font.split(' ').pop() || this.settings.fontFamily;
             tempCtx.beginPath();
             tempCtx.arc(markerX, markerY, circleRadius, 0, Math.PI * 2);
             tempCtx.fillStyle = marker.fillColor;
@@ -1904,7 +1959,7 @@ class ImageEditor {
             tempCtx.lineWidth = lineWidth;
             tempCtx.stroke();
             tempCtx.fillStyle = marker.fontColor;
-            tempCtx.font = `${fontSize}px ${fontFamily}`;
+            tempCtx.font = formatCanvasFont(fontSize, marker.fontFamily || this.settings.fontFamily);
             tempCtx.textAlign = 'center';
             tempCtx.textBaseline = 'middle';
             tempCtx.fillText(marker.number.toString(), markerX, markerY);
@@ -1919,17 +1974,45 @@ class ImageEditor {
             portrait: this.TARGET_HEIGHT_PORTRAIT,
             combined: this.TARGET_WIDTH_COMBINED,
         });
+        if (canPassthroughOriginal({
+            hasMarkers: this.history.length > 0,
+            originalMimeType: currentImageEntry.mimeType,
+            targetMimeType: fmt.mimeType,
+            naturalWidth: this.originalImage.naturalWidth,
+            naturalHeight: this.originalImage.naturalHeight,
+            targetWidthLandscape,
+            targetHeightPortrait,
+            originalDataUrl: currentImageEntry.originalDataUrl,
+        })) {
+            const dataURL = currentImageEntry.originalDataUrl;
+            const filename = buildExportFilename(currentImageEntry.name, fmt.extension);
+            const bytes = estimateDataUrlBytes(dataURL);
+            const sizeLabel = formatFileSize(bytes);
+            return {
+                dataURL,
+                mimeType: fmt.mimeType,
+                fileExtension: fmt.extension,
+                filename,
+                label: fmt.label,
+                sizeLabel,
+                webpFallback: false,
+                passthrough: true,
+                effectiveQuality: null,
+            };
+        }
         const tempCanvas = this.createFinalImageCanvas(targetWidthLandscape, targetHeightPortrait, fmt.opaque);
         let dataURL;
         let fileExtension = fmt.extension;
         let mimeType = fmt.mimeType;
         let label = fmt.label;
         let webpFallback = false;
-        const jpegQuality = 0.92;
+        let effectiveQuality = null;
         try {
             if (fmt.mimeType === 'image/webp') {
-                const encoded = tempCanvas.toDataURL('image/webp', this.settings.webpQuality / 100);
-                if (!encoded.startsWith('data:image/webp')) {
+                const res = encodeCanvasLossy(tempCanvas, 'image/webp', this.settings.webpQuality / 100, {
+                    originalBytes: currentImageEntry.originalSize,
+                });
+                if (!res.supported) {
                     dataURL = tempCanvas.toDataURL('image/png');
                     fileExtension = '.png';
                     mimeType = 'image/png';
@@ -1937,11 +2020,16 @@ class ImageEditor {
                     webpFallback = true;
                 }
                 else {
-                    dataURL = encoded;
+                    dataURL = res.dataURL;
+                    effectiveQuality = Math.round(res.quality * 100);
                 }
             }
             else if (fmt.mimeType === 'image/jpeg') {
-                dataURL = tempCanvas.toDataURL('image/jpeg', jpegQuality);
+                const res = encodeCanvasLossy(tempCanvas, 'image/jpeg', DEFAULT_JPEG_QUALITY, {
+                    originalBytes: currentImageEntry.originalSize,
+                });
+                dataURL = res.dataURL;
+                effectiveQuality = Math.round(res.quality * 100);
             }
             else {
                 dataURL = tempCanvas.toDataURL('image/png');
@@ -1954,7 +2042,7 @@ class ImageEditor {
         const filename = buildExportFilename(currentImageEntry.name, fileExtension);
         const bytes = estimateDataUrlBytes(dataURL);
         const sizeLabel = formatFileSize(bytes);
-        return { dataURL, mimeType, fileExtension, filename, label, sizeLabel, webpFallback };
+        return { dataURL, mimeType, fileExtension, filename, label, sizeLabel, webpFallback, passthrough: false, effectiveQuality };
     }
     saveImage() {
         if (!this.originalImage || this.currentImageIndex < 0 || !this.loadedImages[this.currentImageIndex]) {
@@ -1965,8 +2053,11 @@ class ImageEditor {
         if (artifact.webpFallback) {
             this.showStatus(`WebP encoding is not supported by this browser; saved as PNG (${artifact.sizeLabel}).`, false);
         }
+        else if (artifact.passthrough) {
+            this.showStatus(`Image saved as ${artifact.label} (${artifact.sizeLabel}, original).`, false);
+        }
         else if (artifact.mimeType === 'image/webp') {
-            this.showStatus(`Image saved as WebP (${artifact.sizeLabel}, quality ${this.settings.webpQuality}%).`, false);
+            this.showStatus(`Image saved as WebP (${artifact.sizeLabel}, quality ${artifact.effectiveQuality ?? this.settings.webpQuality}%).`, false);
         }
         else {
             this.showStatus(`Image saved as ${artifact.label} (${artifact.sizeLabel}).`, false);
@@ -2098,7 +2189,7 @@ class ImageEditor {
         this.settings.circleFillColorA = this.circleFillColorAInput.value;
         this.settings.circleFillColorB = this.circleFillColorBInput.value;
         this.settings.circleOutlineColor = this.circleOutlineColorInput.value;
-        this.settings.fontFamily = this.fontFamilyInput.value || "Arial";
+        this.settings.fontFamily = this.fontFamilyInput.value.trim() || "Arial";
         const selectedFormat = this.saveFormatSelect?.value;
         this.settings.saveFormat = ['auto', 'webp', 'png', 'jpeg'].includes(selectedFormat) ? selectedFormat : 'auto';
         this.settings.webpQuality = newWebpQuality;
@@ -2107,7 +2198,8 @@ class ImageEditor {
             this.redoStack = [];
             this.history.forEach(marker => {
                 marker.fontSize = this.settings.fontSize;
-                marker.font = `${this.settings.fontSize}px ${this.settings.fontFamily}`;
+                marker.fontFamily = this.settings.fontFamily;
+                marker.font = formatCanvasFont(this.settings.fontSize, this.settings.fontFamily);
                 marker.fontColor = this.settings.fontColor;
                 marker.circleRadius = this.settings.circleRadius;
                 marker.outlineColor = this.settings.circleOutlineColor;
@@ -2123,25 +2215,43 @@ class ImageEditor {
         if (this.originalImage) {
             this.invalidateDragExportCache(true);
         }
-        localStorage.setItem('imageEditorSettings', JSON.stringify(this.settings));
+        try {
+            localStorage.setItem('imageEditorSettings', JSON.stringify(this.settings));
+        }
+        catch (err) {
+            console.warn('Could not persist settings to localStorage:', err);
+        }
         this.closeSettingsModal();
     }
     loadSettings() {
-        const savedSettings = localStorage.getItem('imageEditorSettings');
+        let savedSettings = null;
+        try {
+            savedSettings = localStorage.getItem('imageEditorSettings');
+        }
+        catch (err) {
+            console.warn('Could not read settings from localStorage:', err);
+        }
         if (savedSettings) {
             try {
                 const parsed = JSON.parse(savedSettings);
                 if (parsed && typeof parsed === 'object') {
                     this.settings = { ...this.settings, ...parsed };
+                    const parsedFontSize = Number(this.settings.fontSize);
+                    this.settings.fontSize = Number.isInteger(parsedFontSize) && parsedFontSize > 0 ? parsedFontSize : 40;
+                    const parsedRadius = Number(this.settings.circleRadius);
+                    this.settings.circleRadius = Number.isInteger(parsedRadius) && parsedRadius > 0 ? parsedRadius : 30;
+                    this.settings.fontFamily = typeof this.settings.fontFamily === 'string' && this.settings.fontFamily.trim()
+                        ? this.settings.fontFamily.trim()
+                        : 'Arial';
                     if (!['auto', 'webp', 'png', 'jpeg'].includes(this.settings.saveFormat)) {
                         this.settings.saveFormat = 'auto';
                     }
-                    this.settings.webpQuality = parseWebpQuality(this.settings.webpQuality) ?? 90;
+                    this.settings.webpQuality = parseWebpQuality(this.settings.webpQuality) ?? DEFAULT_WEBP_QUALITY;
                 }
             }
             catch (e) {
                 console.error("Failed to parse saved settings:", e);
-                localStorage.removeItem('imageEditorSettings');
+                try { localStorage.removeItem('imageEditorSettings'); } catch { }
             }
         }
         this.fontSizeInput.value = this.settings.fontSize.toString();

@@ -9,6 +9,9 @@ export const DEFAULT_EXPORT_LIMITS = {
     combined: 3840,
 };
 
+export const DEFAULT_WEBP_QUALITY = 80;
+export const DEFAULT_JPEG_QUALITY = 0.82;
+
 /**
  * Returns the maximum export dimensions for an image entry.
  * Combined images get a higher 3840px cap; standard images keep 1920px.
@@ -48,8 +51,121 @@ export function resolveSaveFormat(saveFormatSetting, originalMimeType) {
             if (originalMimeType === 'image/jpeg') {
                 return { mimeType: 'image/jpeg', extension: '.jpg', label: 'JPEG', opaque: true };
             }
+            if (originalMimeType === 'image/webp') {
+                return { mimeType: 'image/webp', extension: '.webp', label: 'WebP', opaque: false };
+            }
             return { mimeType: 'image/png', extension: '.png', label: 'PNG', opaque: false };
     }
+}
+
+/**
+ * Determines whether the original image bytes can be exported directly without
+ * re-encoding through a canvas (no markers, matching format, and within limits).
+ * @param {{
+ *   hasMarkers: boolean,
+ *   originalMimeType?: string,
+ *   targetMimeType: string,
+ *   naturalWidth: number,
+ *   naturalHeight: number,
+ *   targetWidthLandscape: number,
+ *   targetHeightPortrait: number,
+ *   originalDataUrl?: string | null,
+ * }} params
+ * @returns {boolean}
+ */
+export function canPassthroughOriginal({
+    hasMarkers,
+    originalMimeType,
+    targetMimeType,
+    naturalWidth,
+    naturalHeight,
+    targetWidthLandscape,
+    targetHeightPortrait,
+    originalDataUrl,
+}) {
+    if (hasMarkers) return false;
+    if (typeof originalMimeType !== 'string' || originalMimeType !== targetMimeType) return false;
+    if (!(naturalWidth > 0 && naturalHeight > 0)) return false;
+    const withinLimits = naturalWidth > naturalHeight
+        ? naturalWidth <= targetWidthLandscape
+        : naturalHeight <= targetHeightPortrait;
+    if (!withinLimits) return false;
+    return typeof originalDataUrl === 'string' && originalDataUrl.startsWith(`data:${targetMimeType};base64,`);
+}
+
+/**
+ * Encodes a canvas in a lossy format (WebP or JPEG), adaptively stepping quality
+ * down via binary search when re-encoding inflates the file well beyond the
+ * original source size.
+ * @param {{ toDataURL: (mimeType: string, quality?: number) => string }} canvas
+ * @param {string} mimeType
+ * @param {number} requestedQuality
+ * @param {{
+ *   originalBytes?: number | null,
+ *   maxSizeRatio?: number,
+ *   minOriginalBytes?: number,
+ *   minQuality?: number,
+ *   maxIterations?: number,
+ * }} [options]
+ * @returns {{ dataURL: string, quality: number, supported: boolean, adapted: boolean }}
+ */
+export function encodeCanvasLossy(
+    canvas,
+    mimeType,
+    requestedQuality,
+    {
+        originalBytes = null,
+        maxSizeRatio = 1.25,
+        minOriginalBytes = 10 * 1024,
+        minQuality = 0.5,
+        maxIterations = 5,
+    } = {}
+) {
+    const initialDataUrl = canvas.toDataURL(mimeType, requestedQuality);
+    if (!initialDataUrl.startsWith(`data:${mimeType}`)) {
+        return { dataURL: initialDataUrl, quality: requestedQuality, supported: false, adapted: false };
+    }
+
+    const initialBytes = estimateDataUrlBytes(initialDataUrl);
+    const targetMaxBytes = Number.isFinite(originalBytes) ? Math.round(originalBytes * maxSizeRatio) : 0;
+    if (
+        requestedQuality >= 1
+        || requestedQuality <= minQuality
+        || !Number.isFinite(originalBytes)
+        || originalBytes < minOriginalBytes
+        || initialBytes <= targetMaxBytes
+    ) {
+        return { dataURL: initialDataUrl, quality: requestedQuality, supported: true, adapted: false };
+    }
+
+    let lo = minQuality;
+    let hi = requestedQuality;
+    let bestUnder = null;
+
+    for (let i = 0; i < maxIterations; i++) {
+        const mid = Math.round(((lo + hi) / 2) * 100) / 100;
+        if (mid <= lo || mid >= hi) break;
+        const candidateUrl = canvas.toDataURL(mimeType, mid);
+        if (!candidateUrl.startsWith(`data:${mimeType}`)) break;
+        const candidateBytes = estimateDataUrlBytes(candidateUrl);
+        if (candidateBytes <= targetMaxBytes) {
+            bestUnder = { dataURL: candidateUrl, quality: mid, bytes: candidateBytes };
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+
+    if (bestUnder) {
+        return { dataURL: bestUnder.dataURL, quality: bestUnder.quality, supported: true, adapted: true };
+    }
+
+    const minUrl = canvas.toDataURL(mimeType, minQuality);
+    if (minUrl.startsWith(`data:${mimeType}`) && estimateDataUrlBytes(minUrl) < initialBytes) {
+        return { dataURL: minUrl, quality: minQuality, supported: true, adapted: true };
+    }
+
+    return { dataURL: initialDataUrl, quality: requestedQuality, supported: true, adapted: false };
 }
 
 /**
@@ -231,4 +347,62 @@ export function populateDragDataTransfer(dataTransfer, dragData) {
     } catch {
         // Ignore if engine restricts text/uri-list.
     }
+}
+
+const EXTENSION_MIME_MAP = {
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.jfif': 'image/jpeg',
+    '.webp': 'image/webp',
+    '.gif': 'image/gif',
+    '.bmp': 'image/bmp',
+    '.svg': 'image/svg+xml',
+    '.avif': 'image/avif',
+};
+
+/**
+ * Infers an image MIME type from `file.type` or falls back to the filename extension
+ * when the browser/OS leaves `file.type` empty.
+ * @param {{ type?: string, name?: string } | null | undefined} file
+ * @returns {string}
+ */
+export function inferImageMimeType(file) {
+    if (typeof file?.type === 'string' && file.type.startsWith('image/')) {
+        return file.type;
+    }
+    const name = typeof file?.name === 'string' ? file.name.trim() : '';
+    const dotIdx = name.lastIndexOf('.');
+    if (dotIdx === -1) return '';
+    const ext = name.slice(dotIdx).toLowerCase();
+    return EXTENSION_MIME_MAP[ext] || '';
+}
+
+/**
+ * Formats a CSS font string for Canvas 2D, safely quoting multi-word font
+ * family names (e.g. "Times New Roman", "Segoe UI, sans-serif").
+ * @param {number} fontSize
+ * @param {string} [fontFamily]
+ * @returns {string}
+ */
+export function formatCanvasFont(fontSize, fontFamily = 'Arial') {
+    const safeSize = Math.max(1, Number.isFinite(Number(fontSize)) ? Number(fontSize) : 1);
+    const rawFamily = typeof fontFamily === 'string' ? fontFamily.trim() : '';
+    const family = rawFamily || 'Arial';
+    const formatted = family
+        .split(',')
+        .map(part => {
+            const token = part.trim();
+            if (!token) return '';
+            if ((token.startsWith('"') && token.endsWith('"')) || (token.startsWith("'") && token.endsWith("'"))) {
+                return token;
+            }
+            if (/\s/.test(token)) {
+                return `"${token.replace(/"/g, '\\"')}"`;
+            }
+            return token;
+        })
+        .filter(Boolean)
+        .join(', ');
+    return `${safeSize}px ${formatted || 'Arial'}`;
 }

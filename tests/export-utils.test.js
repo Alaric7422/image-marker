@@ -1,9 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+    DEFAULT_WEBP_QUALITY,
+    DEFAULT_JPEG_QUALITY,
     getTargetExportLimits,
     resolveSaveFormat,
     parseWebpQuality,
+    canPassthroughOriginal,
+    encodeCanvasLossy,
     copyCanvasAsPng,
     formatFileSize,
     estimateDataUrlBytes,
@@ -12,6 +16,8 @@ import {
     escapeHtmlAttr,
     buildDragOutData,
     populateDragDataTransfer,
+    inferImageMimeType,
+    formatCanvasFont,
 } from '../export-utils.js';
 
 test('getTargetExportLimits returns 1920 for normal images and 3840 for combined images', () => {
@@ -30,6 +36,9 @@ test('resolveSaveFormat respects auto, webp, png, and jpeg settings', () => {
     assert.equal(resolveSaveFormat('auto', 'image/jpeg').mimeType, 'image/jpeg');
     assert.equal(resolveSaveFormat('auto', 'image/jpeg').extension, '.jpg');
     assert.equal(resolveSaveFormat('auto', 'image/jpeg').opaque, true);
+    assert.equal(resolveSaveFormat('auto', 'image/webp').mimeType, 'image/webp');
+    assert.equal(resolveSaveFormat('auto', 'image/webp').extension, '.webp');
+    assert.equal(resolveSaveFormat('auto', 'image/webp').opaque, false);
 
     assert.deepEqual(resolveSaveFormat('webp', 'image/jpeg'), {
         mimeType: 'image/webp',
@@ -156,4 +165,93 @@ test('escapeHtmlAttr, buildDragOutData, and populateDragDataTransfer build clean
     assert.equal(store.get('text/html'), dragData.html);
     assert.equal(store.get('text/uri-list'), dragData.uriList);
     assert.equal(store.has('text/plain'), false);
+});
+
+test('canPassthroughOriginal passes only unmodified images within limits and matching format', () => {
+    const base = {
+        hasMarkers: false,
+        originalMimeType: 'image/webp',
+        targetMimeType: 'image/webp',
+        naturalWidth: 1200,
+        naturalHeight: 800,
+        targetWidthLandscape: 1920,
+        targetHeightPortrait: 1920,
+        originalDataUrl: 'data:image/webp;base64,UklGRg==',
+    };
+    assert.equal(canPassthroughOriginal(base), true);
+    assert.equal(canPassthroughOriginal({ ...base, hasMarkers: true }), false);
+    assert.equal(canPassthroughOriginal({ ...base, targetMimeType: 'image/png' }), false);
+    assert.equal(canPassthroughOriginal({ ...base, naturalWidth: 2400 }), false);
+    assert.equal(canPassthroughOriginal({ ...base, naturalWidth: 800, naturalHeight: 2000 }), false);
+    assert.equal(canPassthroughOriginal({ ...base, originalDataUrl: null }), false);
+    assert.equal(canPassthroughOriginal({ ...base, originalDataUrl: 'data:image/png;base64,AA==' }), false);
+});
+
+test('encodeCanvasLossy skips search when under cap, binary-searches when inflated, and respects quality 1.0 & minQuality', () => {
+    assert.equal(DEFAULT_WEBP_QUALITY, 80);
+    assert.equal(DEFAULT_JPEG_QUALITY, 0.82);
+
+    const makeFakeCanvas = (sizeForQuality, mime = 'image/webp') => {
+        const calls = [];
+        return {
+            calls,
+            toDataURL(m, q) {
+                calls.push({ m, q });
+                const bytes = sizeForQuality(q);
+                const payload = 'A'.repeat(Math.ceil(bytes / 3) * 4);
+                return `data:${m};base64,${payload}`;
+            },
+        };
+    };
+
+    // Under cap (1.25x): single encode, no adaptation
+    const underCanvas = makeFakeCanvas(() => 100 * 1024);
+    const underRes = encodeCanvasLossy(underCanvas, 'image/webp', 0.9, { originalBytes: 100 * 1024 });
+    assert.equal(underRes.supported, true);
+    assert.equal(underRes.adapted, false);
+    assert.equal(underRes.quality, 0.9);
+    assert.equal(underCanvas.calls.length, 1);
+
+    // Inflated at 0.9 (400KB vs 100KB original): adapts down toward target <= 125KB
+    const inflatedCanvas = makeFakeCanvas(q => Math.round((q <= 0.7 ? 110 : q <= 0.8 ? 180 : 400) * 1024));
+    const adaptedRes = encodeCanvasLossy(inflatedCanvas, 'image/webp', 0.9, { originalBytes: 100 * 1024 });
+    assert.equal(adaptedRes.supported, true);
+    assert.equal(adaptedRes.adapted, true);
+    assert.ok(adaptedRes.quality <= 0.7 && adaptedRes.quality >= 0.5);
+    assert.ok(estimateDataUrlBytes(adaptedRes.dataURL) <= 125 * 1024);
+
+    // Quality 1.0 stays lossless/max without adaptation
+    const maxCanvas = makeFakeCanvas(() => 500 * 1024);
+    const maxRes = encodeCanvasLossy(maxCanvas, 'image/webp', 1.0, { originalBytes: 100 * 1024 });
+    assert.equal(maxRes.adapted, false);
+    assert.equal(maxRes.quality, 1.0);
+    assert.equal(maxCanvas.calls.length, 1);
+
+    // Still larger than cap at minQuality: falls back to minQuality (0.5) since it's smaller than initial
+    const floorCanvas = makeFakeCanvas(q => Math.round(q * 400 * 1024));
+    const floorRes = encodeCanvasLossy(floorCanvas, 'image/webp', 0.9, { originalBytes: 100 * 1024 });
+    assert.equal(floorRes.adapted, true);
+    assert.equal(floorRes.quality, 0.5);
+
+    // Unsupported WebP falls back gracefully with supported: false
+    const unsupportedCanvas = { toDataURL: () => 'data:image/png;base64,AAAA' };
+    const unsupportedRes = encodeCanvasLossy(unsupportedCanvas, 'image/webp', 0.8, { originalBytes: 100 * 1024 });
+    assert.equal(unsupportedRes.supported, false);
+});
+
+test('inferImageMimeType uses file.type when present and falls back to filename extension', () => {
+    assert.equal(inferImageMimeType({ type: 'image/webp', name: 'x.bin' }), 'image/webp');
+    assert.equal(inferImageMimeType({ type: '', name: 'photo.webp' }), 'image/webp');
+    assert.equal(inferImageMimeType({ type: '', name: 'PHOTO.JPG' }), 'image/jpeg');
+    assert.equal(inferImageMimeType({ type: 'application/octet-stream', name: 'scan.png' }), 'image/png');
+    assert.equal(inferImageMimeType({ type: '', name: 'readme.txt' }), '');
+    assert.equal(inferImageMimeType(null), '');
+});
+
+test('formatCanvasFont preserves multi-word font families and comma-separated lists', () => {
+    assert.equal(formatCanvasFont(40, 'Arial'), '40px Arial');
+    assert.equal(formatCanvasFont(24, 'Times New Roman'), '24px "Times New Roman"');
+    assert.equal(formatCanvasFont(18, 'Segoe UI, Noto Sans Thai, sans-serif'), '18px "Segoe UI", "Noto Sans Thai", sans-serif');
+    assert.equal(formatCanvasFont(16, '"Courier New"'), '16px "Courier New"');
+    assert.equal(formatCanvasFont(0, '   '), '1px Arial');
 });

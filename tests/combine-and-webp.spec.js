@@ -271,3 +271,122 @@ test('bottom-left and bottom-right corner handles drag immediately with zero hol
         expect(store['text/plain']).toBeUndefined();
     }
 });
+
+test('auto mode preserves WebP format/size via passthrough when unmodified and caps inflation when marked', async ({ page }) => {
+    // Create a noisy WebP image that is small at low quality (e.g. ~20-40KB) so re-encoding at 90% would inflate it
+    const webpBase64 = await page.evaluate(() => {
+        const canvas = document.createElement('canvas');
+        canvas.width = 640;
+        canvas.height = 480;
+        const ctx = canvas.getContext('2d');
+        const imgData = ctx.createImageData(640, 480);
+        let seed = 1337;
+        for (let i = 0; i < imgData.data.length; i += 4) {
+            seed = (seed * 1664525 + 1013904223) >>> 0;
+            imgData.data[i] = seed & 0xff;
+            imgData.data[i + 1] = (seed >>> 8) & 0xff;
+            imgData.data[i + 2] = (seed >>> 16) & 0xff;
+            imgData.data[i + 3] = 255;
+        }
+        ctx.putImageData(imgData, 0, 0);
+        return canvas.toDataURL('image/webp', 0.35).split(',')[1];
+    });
+    const originalBuffer = Buffer.from(webpBase64, 'base64');
+    await page.locator('#loadImageInput').setInputFiles([{
+        name: 'photo.webp',
+        mimeType: 'image/webp',
+        buffer: originalBuffer,
+    }]);
+
+    await expect(page.locator('#filename-display')).toHaveText('photo.webp');
+    await expect(page.locator('#dragOutLeftHandle')).toHaveText('📤 WebP');
+
+    // Unmodified Save in default Auto mode preserves WebP and exact original bytes
+    const downloadPromise = page.waitForEvent('download');
+    await page.locator('#saveImageBtn').click();
+    const download = await downloadPromise;
+    expect(download.suggestedFilename()).toBe('photo_numbered.webp');
+    const savedBuffer = fs.readFileSync(await download.path());
+    expect(savedBuffer.length).toBe(originalBuffer.length);
+    await expect(page.locator('#statusBar')).toContainText('original');
+
+    // Unmodified Drag-Out also serves exact original WebP bytes
+    const dragPayload = await page.evaluate(() => {
+        const el = document.querySelector('#dragOutLeftHandle');
+        const captured = {};
+        const dt = new DataTransfer();
+        const origSetData = dt.setData.bind(dt);
+        dt.setData = (k, v) => {
+            captured[k] = v;
+            try { origSetData(k, v); } catch { }
+        };
+        el.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt }));
+        el.dispatchEvent(new DragEvent('dragend', { bubbles: true, cancelable: true, dataTransfer: dt }));
+        return captured;
+    });
+    expect(dragPayload['DownloadURL']).toMatch(/^image\/webp:photo_numbered\.webp:blob:/);
+    const draggedBase64 = dragPayload['text/uri-list'].split(',')[1];
+    expect(Buffer.from(draggedBase64, 'base64').length).toBe(originalBuffer.length);
+
+    // Even if user sets WebP quality to 90%, adding a marker adapts quality so file size doesn't explode
+    await page.locator('#imageSelect').selectOption('action:settings');
+    await page.locator('#webpQualityInput').fill('90');
+    await page.locator('#saveSettingsBtn').click();
+
+    await page.locator('#modeABtn').click();
+    const box = await page.locator('#imageCanvas').boundingBox();
+    await page.locator('#imageCanvas').click({ position: { x: box.width / 2, y: box.height / 2 } });
+
+    const markedDownloadPromise = page.waitForEvent('download');
+    await page.locator('#saveImageBtn').click();
+    const markedDownload = await markedDownloadPromise;
+    expect(markedDownload.suggestedFilename()).toBe('photo_numbered.webp');
+    const markedBuffer = fs.readFileSync(await markedDownload.path());
+    // Should be far smaller than naive 90% re-encode (adaptive cap targets ~1.25x or 50% quality floor)
+    expect(markedBuffer.length).toBeLessThan(originalBuffer.length * 2.2);
+});
+
+test('handles empty-MIME image import, clears hover on mouseleave, and blocks shortcuts while settings modal is open', async ({ page }) => {
+    const webpBase64 = await page.evaluate(() => {
+        const canvas = document.createElement('canvas');
+        canvas.width = 240;
+        canvas.height = 180;
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#336699';
+        ctx.fillRect(0, 0, 240, 180);
+        return canvas.toDataURL('image/webp', 0.8).split(',')[1];
+    });
+
+    // Import .webp with empty MIME type
+    await page.locator('#loadImageInput').setInputFiles([{
+        name: 'empty-mime.webp',
+        mimeType: '',
+        buffer: Buffer.from(webpBase64, 'base64'),
+    }]);
+    await expect(page.locator('#filename-display')).toHaveText('empty-mime.webp');
+
+    // Place marker #1 at canvas center
+    await page.locator('#modeABtn').click();
+    const box = await page.locator('#imageCanvas').boundingBox();
+    const cx = box.x + box.width / 2;
+    const cy = box.y + box.height / 2;
+    await page.mouse.click(cx, cy);
+    await expect(page.locator('#undoBtn')).toBeEnabled();
+
+    // Hover marker then move outside canvas; Delete must NOT delete marker after mouseleave
+    await page.mouse.move(cx, cy);
+    await page.mouse.move(box.x - 10, box.y - 10);
+    await page.locator('#imageCanvas').dispatchEvent('mouseleave');
+    await page.keyboard.press('Delete');
+    await expect(page.locator('#statusBar')).not.toContainText('Deleted Mode A');
+
+    // Open Settings modal: shortcuts like 'b' must not toggle Mode B behind modal
+    await page.locator('#imageSelect').selectOption('action:settings');
+    await expect(page.locator('#settingsModal')).toBeVisible();
+    await page.locator('#fontFamilyInput').blur();
+    await page.keyboard.press('b');
+    await expect(page.locator('#modeBBtn')).not.toHaveClass(/active-mode/);
+    await expect(page.locator('#modeABtn')).toHaveClass(/active-mode/);
+    await page.keyboard.press('Escape');
+    await expect(page.locator('#settingsModal')).not.toBeVisible();
+});
