@@ -8,6 +8,9 @@ import {
     parseWebpQuality,
     canPassthroughOriginal,
     encodeCanvasLossy,
+    encodeCanvasLossyAsync,
+    canvasToBlob,
+    blobToDataUrl,
     copyCanvasAsPng,
     formatFileSize,
     estimateDataUrlBytes,
@@ -108,8 +111,8 @@ class ImageEditor {
     preparedDragPayload = null;
     dragExportCache = null;
     dragExportDirty = true;
-    dragWarmupTimer = null;
-    dragWarmupIdleId = null;
+    dragExportVersion = 0;
+    dragExportInFlight = null;
     dprAbortController = null;
     settings = {
         fontFamily: "Arial",
@@ -225,11 +228,11 @@ class ImageEditor {
         this.canvas.addEventListener('dragend', (e) => this.handleCanvasDragEnd(e));
         for (const handle of [this.dragOutLeftHandle, this.dragOutRightHandle].filter(Boolean)) {
             handle.addEventListener('pointerenter', () => {
-                if (this.dragExportDirty) this.warmDragExportCache();
+                this.warmDragExportCacheAsync();
             });
             handle.addEventListener('mousedown', (e) => {
                 e.stopPropagation();
-                if (this.dragExportDirty) this.warmDragExportCache();
+                this.warmDragExportCacheAsync();
             });
             handle.addEventListener('click', (e) => e.stopPropagation());
             handle.addEventListener('dragstart', (e) => this.handleDragHandleDragStart(e));
@@ -1262,19 +1265,9 @@ class ImageEditor {
     }
     prepareDragOutPayload() {
         const artifact = this.buildExportArtifact();
-        const blob = dataUrlToBlob(artifact.dataURL);
+        const blob = artifact.blob || dataUrlToBlob(artifact.dataURL);
         const blobUrl = URL.createObjectURL(blob);
         return { ...artifact, blobUrl };
-    }
-    clearDragWarmupTimers() {
-        if (this.dragWarmupTimer) {
-            clearTimeout(this.dragWarmupTimer);
-            this.dragWarmupTimer = null;
-        }
-        if (this.dragWarmupIdleId !== null && typeof window.cancelIdleCallback === 'function') {
-            window.cancelIdleCallback(this.dragWarmupIdleId);
-            this.dragWarmupIdleId = null;
-        }
     }
     updateDragHandlesUI() {
         const handles = [this.dragOutLeftHandle, this.dragOutRightHandle].filter(Boolean);
@@ -1300,8 +1293,9 @@ class ImageEditor {
             h.title = tooltip;
         }
     }
-    invalidateDragExportCache(scheduleWarmup = true) {
-        this.clearDragWarmupTimers();
+    invalidateDragExportCache(_scheduleWarmup = false) {
+        this.dragExportVersion++;
+        this.dragExportInFlight = null;
         this.dragExportDirty = true;
         if (this.dragExportCache) {
             const old = this.dragExportCache;
@@ -1316,30 +1310,14 @@ class ImageEditor {
             }
         }
         this.updateDragHandlesUI();
-        if (scheduleWarmup && this.originalImage) {
-            this.dragWarmupTimer = window.setTimeout(() => {
-                this.dragWarmupTimer = null;
-                if (!this.originalImage || !this.dragExportDirty) return;
-                if (typeof window.requestIdleCallback === 'function') {
-                    this.dragWarmupIdleId = window.requestIdleCallback(() => {
-                        this.dragWarmupIdleId = null;
-                        if (this.originalImage && this.dragExportDirty) {
-                            this.warmDragExportCache();
-                        }
-                    }, { timeout: 300 });
-                }
-                else {
-                    this.warmDragExportCache();
-                }
-            }, 120);
-        }
     }
     warmDragExportCache() {
         if (!this.originalImage) return null;
         if (!this.dragExportDirty && this.dragExportCache) {
             return this.dragExportCache;
         }
-        this.clearDragWarmupTimers();
+        this.dragExportVersion++;
+        this.dragExportInFlight = null;
         const payload = this.prepareDragOutPayload();
         payload.dragData = buildDragOutData(payload);
         payload.wasDragged = false;
@@ -1347,6 +1325,47 @@ class ImageEditor {
         this.dragExportDirty = false;
         this.updateDragHandlesUI();
         return payload;
+    }
+    warmDragExportCacheAsync() {
+        if (!this.originalImage) return Promise.resolve(null);
+        if (!this.dragExportDirty && this.dragExportCache) {
+            return Promise.resolve(this.dragExportCache);
+        }
+        if (this.dragExportInFlight) {
+            return this.dragExportInFlight;
+        }
+        const version = this.dragExportVersion;
+        const task = (async () => {
+            try {
+                const artifact = await this.buildExportArtifactAsync(version);
+                if (!artifact || version !== this.dragExportVersion || !this.originalImage) {
+                    return null;
+                }
+                const blob = artifact.blob || dataUrlToBlob(artifact.dataURL);
+                const blobUrl = URL.createObjectURL(blob);
+                if (version !== this.dragExportVersion || !this.originalImage) {
+                    try { URL.revokeObjectURL(blobUrl); } catch { }
+                    return null;
+                }
+                const payload = { ...artifact, blobUrl, wasDragged: false };
+                payload.dragData = buildDragOutData(payload);
+                this.dragExportCache = payload;
+                this.dragExportDirty = false;
+                this.updateDragHandlesUI();
+                return payload;
+            }
+            catch (err) {
+                console.warn('Async drag-out preparation failed:', err);
+                return null;
+            }
+            finally {
+                if (this.dragExportInFlight === task) {
+                    this.dragExportInFlight = null;
+                }
+            }
+        })();
+        this.dragExportInFlight = task;
+        return task;
     }
     handleDragHandleDragStart(event) {
         event.stopPropagation();
@@ -1966,6 +1985,43 @@ class ImageEditor {
         });
         return tempCanvas;
     }
+    getLossyQualityHint(imageEntry, mimeType, requestedQuality, targetWidth, targetHeight) {
+        const key = `${mimeType}:${requestedQuality}:${targetWidth}x${targetHeight}`;
+        const cached = imageEntry?._lossyQualityHint;
+        return cached && cached.key === key ? cached.quality : null;
+    }
+    setLossyQualityHint(imageEntry, mimeType, requestedQuality, targetWidth, targetHeight, quality) {
+        if (!imageEntry) return;
+        imageEntry._lossyQualityHint = {
+            key: `${mimeType}:${requestedQuality}:${targetWidth}x${targetHeight}`,
+            quality,
+        };
+    }
+    getPassthroughBlob(imageEntry, targetMimeType) {
+        if (!(imageEntry?.file instanceof Blob)) return null;
+        return imageEntry.file.type === targetMimeType
+            ? imageEntry.file
+            : imageEntry.file.slice(0, imageEntry.file.size, targetMimeType);
+    }
+    buildPassthroughArtifact(currentImageEntry, fmt) {
+        const dataURL = currentImageEntry.originalDataUrl;
+        const filename = buildExportFilename(currentImageEntry.name, fmt.extension);
+        const blob = this.getPassthroughBlob(currentImageEntry, fmt.mimeType);
+        const bytes = blob ? blob.size : estimateDataUrlBytes(dataURL);
+        const sizeLabel = formatFileSize(bytes);
+        return {
+            dataURL,
+            blob,
+            mimeType: fmt.mimeType,
+            fileExtension: fmt.extension,
+            filename,
+            label: fmt.label,
+            sizeLabel,
+            webpFallback: false,
+            passthrough: true,
+            effectiveQuality: null,
+        };
+    }
     buildExportArtifact() {
         const currentImageEntry = this.loadedImages[this.currentImageIndex];
         const fmt = resolveSaveFormat(this.settings.saveFormat, currentImageEntry.mimeType);
@@ -1984,21 +2040,7 @@ class ImageEditor {
             targetHeightPortrait,
             originalDataUrl: currentImageEntry.originalDataUrl,
         })) {
-            const dataURL = currentImageEntry.originalDataUrl;
-            const filename = buildExportFilename(currentImageEntry.name, fmt.extension);
-            const bytes = estimateDataUrlBytes(dataURL);
-            const sizeLabel = formatFileSize(bytes);
-            return {
-                dataURL,
-                mimeType: fmt.mimeType,
-                fileExtension: fmt.extension,
-                filename,
-                label: fmt.label,
-                sizeLabel,
-                webpFallback: false,
-                passthrough: true,
-                effectiveQuality: null,
-            };
+            return this.buildPassthroughArtifact(currentImageEntry, fmt);
         }
         const tempCanvas = this.createFinalImageCanvas(targetWidthLandscape, targetHeightPortrait, fmt.opaque);
         let dataURL;
@@ -2008,11 +2050,21 @@ class ImageEditor {
         let webpFallback = false;
         let effectiveQuality = null;
         try {
-            if (fmt.mimeType === 'image/webp') {
-                const res = encodeCanvasLossy(tempCanvas, 'image/webp', this.settings.webpQuality / 100, {
+            if (fmt.mimeType === 'image/webp' || fmt.mimeType === 'image/jpeg') {
+                const requestedQuality = fmt.mimeType === 'image/webp'
+                    ? this.settings.webpQuality / 100
+                    : DEFAULT_JPEG_QUALITY;
+                const res = encodeCanvasLossy(tempCanvas, fmt.mimeType, requestedQuality, {
                     originalBytes: currentImageEntry.originalSize,
+                    initialQualityHint: this.getLossyQualityHint(
+                        currentImageEntry,
+                        fmt.mimeType,
+                        requestedQuality,
+                        tempCanvas.width,
+                        tempCanvas.height
+                    ),
                 });
-                if (!res.supported) {
+                if (!res.supported && fmt.mimeType === 'image/webp') {
                     dataURL = tempCanvas.toDataURL('image/png');
                     fileExtension = '.png';
                     mimeType = 'image/png';
@@ -2022,14 +2074,17 @@ class ImageEditor {
                 else {
                     dataURL = res.dataURL;
                     effectiveQuality = Math.round(res.quality * 100);
+                    if (res.adapted) {
+                        this.setLossyQualityHint(
+                            currentImageEntry,
+                            fmt.mimeType,
+                            requestedQuality,
+                            tempCanvas.width,
+                            tempCanvas.height,
+                            res.quality
+                        );
+                    }
                 }
-            }
-            else if (fmt.mimeType === 'image/jpeg') {
-                const res = encodeCanvasLossy(tempCanvas, 'image/jpeg', DEFAULT_JPEG_QUALITY, {
-                    originalBytes: currentImageEntry.originalSize,
-                });
-                dataURL = res.dataURL;
-                effectiveQuality = Math.round(res.quality * 100);
             }
             else {
                 dataURL = tempCanvas.toDataURL('image/png');
@@ -2044,12 +2099,106 @@ class ImageEditor {
         const sizeLabel = formatFileSize(bytes);
         return { dataURL, mimeType, fileExtension, filename, label, sizeLabel, webpFallback, passthrough: false, effectiveQuality };
     }
+    async buildExportArtifactAsync(version) {
+        if (version !== this.dragExportVersion || !this.originalImage || this.currentImageIndex < 0) {
+            return null;
+        }
+        const currentImageEntry = this.loadedImages[this.currentImageIndex];
+        if (!currentImageEntry) return null;
+        const fmt = resolveSaveFormat(this.settings.saveFormat, currentImageEntry.mimeType);
+        const { targetWidthLandscape, targetHeightPortrait } = getTargetExportLimits(currentImageEntry, {
+            landscape: this.TARGET_WIDTH_LANDSCAPE,
+            portrait: this.TARGET_HEIGHT_PORTRAIT,
+            combined: this.TARGET_WIDTH_COMBINED,
+        });
+        if (canPassthroughOriginal({
+            hasMarkers: this.history.length > 0,
+            originalMimeType: currentImageEntry.mimeType,
+            targetMimeType: fmt.mimeType,
+            naturalWidth: this.originalImage.naturalWidth,
+            naturalHeight: this.originalImage.naturalHeight,
+            targetWidthLandscape,
+            targetHeightPortrait,
+            originalDataUrl: currentImageEntry.originalDataUrl,
+        })) {
+            return this.buildPassthroughArtifact(currentImageEntry, fmt);
+        }
+        const tempCanvas = this.createFinalImageCanvas(targetWidthLandscape, targetHeightPortrait, fmt.opaque);
+        const canvasWidth = tempCanvas.width;
+        const canvasHeight = tempCanvas.height;
+        let blob = null;
+        let fileExtension = fmt.extension;
+        let mimeType = fmt.mimeType;
+        let label = fmt.label;
+        let webpFallback = false;
+        let effectiveQuality = null;
+        const shouldCancel = () => version !== this.dragExportVersion;
+        try {
+            if (fmt.mimeType === 'image/webp' || fmt.mimeType === 'image/jpeg') {
+                const requestedQuality = fmt.mimeType === 'image/webp'
+                    ? this.settings.webpQuality / 100
+                    : DEFAULT_JPEG_QUALITY;
+                const res = await encodeCanvasLossyAsync(tempCanvas, fmt.mimeType, requestedQuality, {
+                    originalBytes: currentImageEntry.originalSize,
+                    initialQualityHint: this.getLossyQualityHint(
+                        currentImageEntry,
+                        fmt.mimeType,
+                        requestedQuality,
+                        canvasWidth,
+                        canvasHeight
+                    ),
+                    shouldCancel,
+                });
+                if (res.cancelled || shouldCancel()) return null;
+                if (!res.supported && fmt.mimeType === 'image/webp') {
+                    blob = await canvasToBlob(tempCanvas, 'image/png');
+                    fileExtension = '.png';
+                    mimeType = 'image/png';
+                    label = 'PNG';
+                    webpFallback = true;
+                }
+                else if (!res.supported) {
+                    blob = await canvasToBlob(tempCanvas, fmt.mimeType, requestedQuality);
+                    effectiveQuality = Math.round(requestedQuality * 100);
+                }
+                else {
+                    blob = res.blob;
+                    effectiveQuality = Math.round(res.quality * 100);
+                    if (res.adapted) {
+                        this.setLossyQualityHint(
+                            currentImageEntry,
+                            fmt.mimeType,
+                            requestedQuality,
+                            canvasWidth,
+                            canvasHeight,
+                            res.quality
+                        );
+                    }
+                }
+            }
+            else {
+                blob = await canvasToBlob(tempCanvas, 'image/png');
+            }
+        }
+        finally {
+            tempCanvas.width = 0;
+            tempCanvas.height = 0;
+        }
+        if (!blob || shouldCancel()) return null;
+        const dataURL = await blobToDataUrl(blob);
+        if (shouldCancel()) return null;
+        const filename = buildExportFilename(currentImageEntry.name, fileExtension);
+        const sizeLabel = formatFileSize(blob.size);
+        return { dataURL, blob, mimeType, fileExtension, filename, label, sizeLabel, webpFallback, passthrough: false, effectiveQuality };
+    }
     saveImage() {
         if (!this.originalImage || this.currentImageIndex < 0 || !this.loadedImages[this.currentImageIndex]) {
             this.showStatus("No image to save.", true);
             return;
         }
-        const artifact = this.buildExportArtifact();
+        const artifact = (!this.dragExportDirty && this.dragExportCache)
+            ? this.dragExportCache
+            : this.buildExportArtifact();
         if (artifact.webpFallback) {
             this.showStatus(`WebP encoding is not supported by this browser; saved as PNG (${artifact.sizeLabel}).`, false);
         }

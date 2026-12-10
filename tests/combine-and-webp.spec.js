@@ -390,3 +390,62 @@ test('handles empty-MIME image import, clears hover on mouseleave, and blocks sh
     await page.keyboard.press('Escape');
     await expect(page.locator('#settingsModal')).not.toBeVisible();
 });
+
+test('does not auto-encode during rapid marking/page switching and warms drag handle asynchronously on hover', async ({ page }) => {
+    const makeSample = async (name, color) => {
+        const base64 = await page.evaluate(c => {
+            const canvas = document.createElement('canvas');
+            canvas.width = 320;
+            canvas.height = 240;
+            const ctx = canvas.getContext('2d');
+            ctx.fillStyle = c;
+            ctx.fillRect(0, 0, 320, 240);
+            return canvas.toDataURL('image/png').split(',')[1];
+        }, color);
+        return { name, mimeType: 'image/png', buffer: Buffer.from(base64, 'base64') };
+    };
+
+    await page.locator('#loadImageInput').setInputFiles([
+        await makeSample('p1.png', '#114488'),
+        await makeSample('p2.png', '#884411'),
+    ]);
+
+    // Waiting > 250ms after loading/switching should NOT have triggered background encoding (stays on-demand)
+    await page.waitForTimeout(250);
+    await expect(page.locator('#dragOutLeftHandle')).toHaveAttribute('title', 'Drag image out (PNG)');
+
+    // Place markers rapidly and switch pages; still no background encoding until hover/drag/save
+    await page.locator('#modeABtn').click();
+    const box = await page.locator('#imageCanvas').boundingBox();
+    await page.mouse.click(box.x + box.width * 0.3, box.y + box.height * 0.4);
+    await page.mouse.click(box.x + box.width * 0.6, box.y + box.height * 0.6);
+    await page.locator('#nextImageBtn').click();
+    await page.locator('#prevImageBtn').click();
+    await page.waitForTimeout(250);
+    await expect(page.locator('#dragOutLeftHandle')).toHaveAttribute('title', 'Drag image out (PNG)');
+
+    // Hovering corner drag handle warms cache asynchronously and updates tooltip with byte size
+    await page.locator('#dragOutLeftHandle').dispatchEvent('pointerenter');
+    await expect(page.locator('#dragOutLeftHandle')).toHaveAttribute('title', /p1_numbered\.png · PNG · \d+/);
+
+    // Subsequent dragstart and save reuse warm cache cleanly
+    const dragStore = await page.evaluate(() => {
+        const el = document.querySelector('#dragOutLeftHandle');
+        const captured = {};
+        const dt = new DataTransfer();
+        const origSetData = dt.setData.bind(dt);
+        dt.setData = (k, v) => {
+            captured[k] = v;
+            try { origSetData(k, v); } catch { }
+        };
+        el.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt }));
+        el.dispatchEvent(new DragEvent('dragend', { bubbles: true, cancelable: true, dataTransfer: dt }));
+        return captured;
+    });
+    expect(dragStore['DownloadURL']).toMatch(/^image\/png:p1_numbered\.png:blob:/);
+
+    const downloadPromise = page.waitForEvent('download');
+    await page.locator('#saveImageBtn').click();
+    const download = await downloadPromise;
+    expect(download.suggestedFilename()).toBe('p1_numbered.png');
+});

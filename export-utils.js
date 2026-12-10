@@ -93,6 +93,24 @@ export function canPassthroughOriginal({
     return typeof originalDataUrl === 'string' && originalDataUrl.startsWith(`data:${targetMimeType};base64,`);
 }
 
+function shouldAttemptAdaptiveLossy(requestedQuality, originalBytes, minQuality, minOriginalBytes) {
+    return (
+        requestedQuality < 1
+        && requestedQuality > minQuality
+        && Number.isFinite(originalBytes)
+        && originalBytes >= minOriginalBytes
+    );
+}
+
+function hasValidQualityHint(initialQualityHint, minQuality, requestedQuality) {
+    return (
+        typeof initialQualityHint === 'number'
+        && Number.isFinite(initialQualityHint)
+        && initialQualityHint >= minQuality
+        && initialQualityHint < requestedQuality
+    );
+}
+
 /**
  * Encodes a canvas in a lossy format (WebP or JPEG), adaptively stepping quality
  * down via binary search when re-encoding inflates the file well beyond the
@@ -106,6 +124,7 @@ export function canPassthroughOriginal({
  *   minOriginalBytes?: number,
  *   minQuality?: number,
  *   maxIterations?: number,
+ *   initialQualityHint?: number | null,
  * }} [options]
  * @returns {{ dataURL: string, quality: number, supported: boolean, adapted: boolean }}
  */
@@ -118,28 +137,30 @@ export function encodeCanvasLossy(
         maxSizeRatio = 1.25,
         minOriginalBytes = 10 * 1024,
         minQuality = 0.5,
-        maxIterations = 5,
+        maxIterations = 4,
+        initialQualityHint = null,
     } = {}
 ) {
-    const initialDataUrl = canvas.toDataURL(mimeType, requestedQuality);
+    const canAdapt = shouldAttemptAdaptiveLossy(requestedQuality, originalBytes, minQuality, minOriginalBytes);
+    const targetMaxBytes = canAdapt ? Math.round(originalBytes * maxSizeRatio) : 0;
+    const useHint = canAdapt && hasValidQualityHint(initialQualityHint, minQuality, requestedQuality);
+    const firstQuality = useHint ? initialQualityHint : requestedQuality;
+
+    const initialDataUrl = canvas.toDataURL(mimeType, firstQuality);
     if (!initialDataUrl.startsWith(`data:${mimeType}`)) {
         return { dataURL: initialDataUrl, quality: requestedQuality, supported: false, adapted: false };
     }
 
     const initialBytes = estimateDataUrlBytes(initialDataUrl);
-    const targetMaxBytes = Number.isFinite(originalBytes) ? Math.round(originalBytes * maxSizeRatio) : 0;
-    if (
-        requestedQuality >= 1
-        || requestedQuality <= minQuality
-        || !Number.isFinite(originalBytes)
-        || originalBytes < minOriginalBytes
-        || initialBytes <= targetMaxBytes
-    ) {
+    if (!canAdapt) {
         return { dataURL: initialDataUrl, quality: requestedQuality, supported: true, adapted: false };
+    }
+    if (initialBytes <= targetMaxBytes) {
+        return { dataURL: initialDataUrl, quality: firstQuality, supported: true, adapted: useHint };
     }
 
     let lo = minQuality;
-    let hi = requestedQuality;
+    let hi = firstQuality;
     let bestUnder = null;
 
     for (let i = 0; i < maxIterations; i++) {
@@ -160,12 +181,113 @@ export function encodeCanvasLossy(
         return { dataURL: bestUnder.dataURL, quality: bestUnder.quality, supported: true, adapted: true };
     }
 
-    const minUrl = canvas.toDataURL(mimeType, minQuality);
-    if (minUrl.startsWith(`data:${mimeType}`) && estimateDataUrlBytes(minUrl) < initialBytes) {
-        return { dataURL: minUrl, quality: minQuality, supported: true, adapted: true };
+    if (firstQuality > minQuality) {
+        const minUrl = canvas.toDataURL(mimeType, minQuality);
+        if (minUrl.startsWith(`data:${mimeType}`) && estimateDataUrlBytes(minUrl) < initialBytes) {
+            return { dataURL: minUrl, quality: minQuality, supported: true, adapted: true };
+        }
     }
 
-    return { dataURL: initialDataUrl, quality: requestedQuality, supported: true, adapted: false };
+    return { dataURL: initialDataUrl, quality: firstQuality, supported: true, adapted: useHint };
+}
+
+/**
+ * Asynchronous counterpart of `encodeCanvasLossy` backed by `canvas.toBlob`
+ * so background/hover drag preparation never blocks the main thread.
+ * @param {HTMLCanvasElement} canvas
+ * @param {string} mimeType
+ * @param {number} requestedQuality
+ * @param {{
+ *   originalBytes?: number | null,
+ *   maxSizeRatio?: number,
+ *   minOriginalBytes?: number,
+ *   minQuality?: number,
+ *   maxIterations?: number,
+ *   initialQualityHint?: number | null,
+ *   toBlob?: Function,
+ *   shouldCancel?: (() => boolean) | null,
+ * }} [options]
+ * @returns {Promise<{ blob: Blob | null, quality: number, supported: boolean, adapted: boolean, cancelled: boolean }>}
+ */
+export async function encodeCanvasLossyAsync(
+    canvas,
+    mimeType,
+    requestedQuality,
+    {
+        originalBytes = null,
+        maxSizeRatio = 1.25,
+        minOriginalBytes = 10 * 1024,
+        minQuality = 0.5,
+        maxIterations = 4,
+        initialQualityHint = null,
+        toBlob = canvasToBlob,
+        shouldCancel = null,
+    } = {}
+) {
+    const isCancelled = () => typeof shouldCancel === 'function' && shouldCancel();
+    if (isCancelled()) {
+        return { blob: null, quality: requestedQuality, supported: true, adapted: false, cancelled: true };
+    }
+
+    const canAdapt = shouldAttemptAdaptiveLossy(requestedQuality, originalBytes, minQuality, minOriginalBytes);
+    const targetMaxBytes = canAdapt ? Math.round(originalBytes * maxSizeRatio) : 0;
+    const useHint = canAdapt && hasValidQualityHint(initialQualityHint, minQuality, requestedQuality);
+    const firstQuality = useHint ? initialQualityHint : requestedQuality;
+
+    const initialBlob = await toBlob(canvas, mimeType, firstQuality);
+    if (isCancelled()) {
+        return { blob: null, quality: requestedQuality, supported: true, adapted: false, cancelled: true };
+    }
+    if (!initialBlob || initialBlob.type !== mimeType) {
+        return { blob: null, quality: requestedQuality, supported: false, adapted: false, cancelled: false };
+    }
+
+    const initialBytes = initialBlob.size;
+    if (!canAdapt) {
+        return { blob: initialBlob, quality: requestedQuality, supported: true, adapted: false, cancelled: false };
+    }
+    if (initialBytes <= targetMaxBytes) {
+        return { blob: initialBlob, quality: firstQuality, supported: true, adapted: useHint, cancelled: false };
+    }
+
+    let lo = minQuality;
+    let hi = firstQuality;
+    let bestUnder = null;
+
+    for (let i = 0; i < maxIterations; i++) {
+        if (isCancelled()) {
+            return { blob: null, quality: requestedQuality, supported: true, adapted: false, cancelled: true };
+        }
+        const mid = Math.round(((lo + hi) / 2) * 100) / 100;
+        if (mid <= lo || mid >= hi) break;
+        const candidateBlob = await toBlob(canvas, mimeType, mid);
+        if (isCancelled()) {
+            return { blob: null, quality: requestedQuality, supported: true, adapted: false, cancelled: true };
+        }
+        if (!candidateBlob || candidateBlob.type !== mimeType) break;
+        if (candidateBlob.size <= targetMaxBytes) {
+            bestUnder = { blob: candidateBlob, quality: mid };
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+
+    if (bestUnder) {
+        return { blob: bestUnder.blob, quality: bestUnder.quality, supported: true, adapted: true, cancelled: false };
+    }
+
+    if (firstQuality > minQuality && !isCancelled()) {
+        const minBlob = await toBlob(canvas, mimeType, minQuality);
+        if (isCancelled()) {
+            return { blob: null, quality: requestedQuality, supported: true, adapted: false, cancelled: true };
+        }
+        if (minBlob && minBlob.type === mimeType && minBlob.size < initialBytes) {
+            return { blob: minBlob, quality: minQuality, supported: true, adapted: true, cancelled: false };
+        }
+    }
+
+    return { blob: initialBlob, quality: firstQuality, supported: true, adapted: useHint, cancelled: false };
 }
 
 /**
@@ -195,6 +317,20 @@ export function parseWebpQuality(value) {
 export function canvasToBlob(canvas, mimeType, quality) {
     return new Promise(resolve => {
         canvas.toBlob(resolve, mimeType, quality);
+    });
+}
+
+/**
+ * Converts a Blob into a base64 data URL asynchronously via FileReader.
+ * @param {Blob} blob
+ * @returns {Promise<string>}
+ */
+export function blobToDataUrl(blob) {
+    return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Failed to read image blob.'));
+        reader.readAsDataURL(blob);
     });
 }
 

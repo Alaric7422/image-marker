@@ -8,6 +8,7 @@ import {
     parseWebpQuality,
     canPassthroughOriginal,
     encodeCanvasLossy,
+    encodeCanvasLossyAsync,
     copyCanvasAsPng,
     formatFileSize,
     estimateDataUrlBytes,
@@ -254,4 +255,106 @@ test('formatCanvasFont preserves multi-word font families and comma-separated li
     assert.equal(formatCanvasFont(18, 'Segoe UI, Noto Sans Thai, sans-serif'), '18px "Segoe UI", "Noto Sans Thai", sans-serif');
     assert.equal(formatCanvasFont(16, '"Courier New"'), '16px "Courier New"');
     assert.equal(formatCanvasFont(0, '   '), '1px Arial');
+});
+
+test('encodeCanvasLossy uses initialQualityHint to skip full-quality pass when hint fits cap', () => {
+    const calls = [];
+    const canvas = {
+        toDataURL(m, q) {
+            calls.push(q);
+            const bytes = q <= 0.68 ? 105 * 1024 : 300 * 1024;
+            return `data:${m};base64,${'A'.repeat(Math.ceil(bytes / 3) * 4)}`;
+        },
+    };
+    const fastRes = encodeCanvasLossy(canvas, 'image/webp', 0.9, {
+        originalBytes: 100 * 1024,
+        initialQualityHint: 0.68,
+    });
+    assert.equal(fastRes.supported, true);
+    assert.equal(fastRes.adapted, true);
+    assert.equal(fastRes.quality, 0.68);
+    assert.deepEqual(calls, [0.68]);
+
+    // If hint exceeds cap, searches only [minQuality, hint]
+    const calls2 = [];
+    const canvas2 = {
+        toDataURL(m, q) {
+            calls2.push(q);
+            const bytes = q <= 0.58 ? 110 * 1024 : 250 * 1024;
+            return `data:${m};base64,${'A'.repeat(Math.ceil(bytes / 3) * 4)}`;
+        },
+    };
+    const narrowedRes = encodeCanvasLossy(canvas2, 'image/webp', 0.9, {
+        originalBytes: 100 * 1024,
+        initialQualityHint: 0.68,
+    });
+    assert.equal(narrowedRes.adapted, true);
+    assert.ok(narrowedRes.quality <= 0.58 && narrowedRes.quality >= 0.5);
+    assert.ok(calls2.every(q => q <= 0.68));
+});
+
+test('encodeCanvasLossyAsync adapts quality, honors hints, supports cancellation, and detects unsupported MIME', async () => {
+    const makeAsyncToBlob = sizeFn => {
+        const calls = [];
+        return {
+            calls,
+            toBlob: async (_canvas, mimeType, q) => {
+                calls.push(q);
+                return { type: mimeType, size: sizeFn(q) };
+            },
+        };
+    };
+
+    // Under cap
+    const under = makeAsyncToBlob(() => 95 * 1024);
+    const underRes = await encodeCanvasLossyAsync({}, 'image/webp', 0.9, {
+        originalBytes: 100 * 1024,
+        toBlob: under.toBlob,
+    });
+    assert.equal(underRes.supported, true);
+    assert.equal(underRes.adapted, false);
+    assert.equal(underRes.cancelled, false);
+    assert.equal(underRes.quality, 0.9);
+    assert.deepEqual(under.calls, [0.9]);
+
+    // Binary search when inflated
+    const inflated = makeAsyncToBlob(q => Math.round((q <= 0.65 ? 115 : 350) * 1024));
+    const adaptedRes = await encodeCanvasLossyAsync({}, 'image/webp', 0.9, {
+        originalBytes: 100 * 1024,
+        toBlob: inflated.toBlob,
+    });
+    assert.equal(adaptedRes.adapted, true);
+    assert.ok(adaptedRes.quality <= 0.65 && adaptedRes.quality >= 0.5);
+
+    // Hint fast path
+    const hint = makeAsyncToBlob(() => 105 * 1024);
+    const hintRes = await encodeCanvasLossyAsync({}, 'image/webp', 0.9, {
+        originalBytes: 100 * 1024,
+        initialQualityHint: 0.65,
+        toBlob: hint.toBlob,
+    });
+    assert.equal(hintRes.adapted, true);
+    assert.equal(hintRes.quality, 0.65);
+    assert.deepEqual(hint.calls, [0.65]);
+
+    // Cancellation stops before encoding
+    let cancelledFlag = false;
+    const cancelRes = await encodeCanvasLossyAsync({}, 'image/webp', 0.9, {
+        originalBytes: 100 * 1024,
+        toBlob: async () => {
+            cancelledFlag = true;
+            return { type: 'image/webp', size: 300 * 1024 };
+        },
+        shouldCancel: () => cancelledFlag,
+    });
+    assert.equal(cancelRes.cancelled, true);
+    assert.equal(cancelRes.blob, null);
+
+    // Unsupported MIME type fallback check
+    const unsupportedRes = await encodeCanvasLossyAsync({}, 'image/webp', 0.8, {
+        originalBytes: 100 * 1024,
+        toBlob: async () => ({ type: 'image/png', size: 200 * 1024 }),
+    });
+    assert.equal(unsupportedRes.supported, false);
+    assert.equal(unsupportedRes.cancelled, false);
 });
