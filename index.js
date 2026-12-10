@@ -1432,7 +1432,7 @@ class ImageEditor {
             this.isPanning = true;
             this.lastPanX = event.clientX;
             this.lastPanY = event.clientY;
-            this.canvas.style.cursor = 'grabbing';
+            this.updateCursorStyle();
             event.preventDefault();
             return;
         }
@@ -1608,30 +1608,33 @@ class ImageEditor {
     }
     updateCursorStyle() {
         this.canvas.classList.toggle('panning', this.isPanning);
+        this.canvas.style.cursor = '';
+        let cursorKey;
         if (this.isReadyToDragOut) {
-            this.canvas.style.cursor = 'copy';
-            return;
+            cursorKey = 'copy';
         }
-        if (this.isPanning) {
-            this.canvas.style.cursor = 'grabbing';
-            return;
+        else if (this.isPanning) {
+            cursorKey = 'grabbing';
         }
-        if (this.isSpacePressed) {
-            this.canvas.style.cursor = 'grab';
-            return;
+        else if (this.isSpacePressed) {
+            cursorKey = 'grab';
         }
-        if (!this.originalImage) {
-            this.canvas.style.cursor = 'default';
+        else if (!this.originalImage) {
+            cursorKey = 'default';
         }
         else if (this.hoveredMarkerIndex !== -1) {
-            this.canvas.style.cursor = 'pointer';
+            cursorKey = 'pointer';
         }
-        else if (this.drawingMode) {
-            this.canvas.style.cursor = 'crosshair';
+        else if (this.drawingMode === 'A') {
+            cursorKey = 'crosshair-a';
+        }
+        else if (this.drawingMode === 'B') {
+            cursorKey = 'crosshair-b';
         }
         else {
-            this.canvas.style.cursor = 'grab';
+            cursorKey = 'grab';
         }
+        this.canvas.dataset.cursor = cursorKey;
     }
     // --- Touch Event Handlers ---
     handleTouchStart(event) {

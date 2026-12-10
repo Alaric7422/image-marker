@@ -449,3 +449,67 @@ test('does not auto-encode during rapid marking/page switching and warms drag ha
     const download = await downloadPromise;
     expect(download.suggestedFilename()).toBe('p1_numbered.png');
 });
+
+test('uses high-contrast dual-outline custom SVG cursors across canvas modes', async ({ page }) => {
+    const canvas = page.locator('#imageCanvas');
+    await expect(canvas).toHaveAttribute('data-cursor', 'default');
+
+    // Load a pure white image to verify cursors don't rely on single-color defaults
+    const whitePng = await makePngFile(page, 'white.png', 300, 200, '#ffffff');
+    await page.locator('#loadImageInput').setInputFiles([whitePng]);
+
+    await expect(canvas).toHaveAttribute('data-cursor', 'grab');
+    const grabCursor = await canvas.evaluate(el => getComputedStyle(el).cursor);
+    expect(grabCursor).toContain('url("data:image/svg+xml,');
+    expect(grabCursor).toContain('grab');
+
+    // Mode A -> crosshair-a
+    await page.locator('#modeABtn').click();
+    await expect(canvas).toHaveAttribute('data-cursor', 'crosshair-a');
+    const cursorA = await canvas.evaluate(el => getComputedStyle(el).cursor);
+    expect(cursorA).toContain('url("data:image/svg+xml,');
+
+    // Mode B -> crosshair-b (distinct from Mode A)
+    await page.locator('#modeBBtn').click();
+    await expect(canvas).toHaveAttribute('data-cursor', 'crosshair-b');
+    const cursorB = await canvas.evaluate(el => getComputedStyle(el).cursor);
+    expect(cursorB).toContain('url("data:image/svg+xml,');
+    expect(cursorB).not.toBe(cursorA);
+
+    // Place marker and hover over it -> pointer
+    const box = await canvas.boundingBox();
+    const cx = box.x + box.width / 2;
+    const cy = box.y + box.height / 2;
+    await page.mouse.click(cx, cy);
+    await page.mouse.move(cx + 1, cy + 1);
+    await expect(canvas).toHaveAttribute('data-cursor', 'pointer');
+    const pointerCursor = await canvas.evaluate(el => getComputedStyle(el).cursor);
+    expect(pointerCursor).toContain('url("data:image/svg+xml,');
+
+    // Validate all SVG data URLs defined in #imageCanvas[data-cursor] rules parse cleanly
+    const svgChecks = await page.evaluate(() => {
+        const keys = ['crosshair-a', 'crosshair-b', 'grab', 'grabbing', 'pointer', 'copy'];
+        const canvasEl = document.getElementById('imageCanvas');
+        const orig = canvasEl.dataset.cursor;
+        const parser = new DOMParser();
+        const results = keys.map(key => {
+            canvasEl.dataset.cursor = key;
+            const cssCursor = getComputedStyle(canvasEl).cursor;
+            const match = /url\("data:image\/svg\+xml,([^"]+)"\)/.exec(cssCursor);
+            if (!match) return { key, ok: false, reason: 'no svg data url' };
+            const svgText = decodeURIComponent(match[1]);
+            const doc = parser.parseFromString(svgText, 'image/svg+xml');
+            const root = doc.documentElement;
+            const hasErr = !!doc.querySelector('parsererror');
+            return {
+                key,
+                ok: !hasErr && root.tagName === 'svg' && !!root.getAttribute('width') && !!root.getAttribute('height'),
+            };
+        });
+        canvasEl.dataset.cursor = orig;
+        return results;
+    });
+    for (const check of svgChecks) {
+        expect(check.ok, `SVG cursor ${check.key} should parse cleanly`).toBe(true);
+    }
+});
