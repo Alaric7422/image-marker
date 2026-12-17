@@ -513,3 +513,32 @@ test('uses high-contrast dual-outline custom SVG cursors across canvas modes', a
         expect(check.ok, `SVG cursor ${check.key} should parse cleanly`).toBe(true);
     }
 });
+
+test('auto-sizes marker radius and font by image dimensions and allows switching to fixed pixel size', async ({ page }) => {
+    const small = await makePngFile(page, 'small.png', 400, 300, '#ffffff');
+    const large = await makePngFile(page, 'large.png', 2000, 1600, '#ffffff');
+    await page.locator('#loadImageInput').setInputFiles([small, large]);
+
+    // Natural sort puts large.png first (2000x1600 -> shortSide = 1600 -> Radius 48 px, Font 64 px)
+    await expect(page.locator('#filename-display')).toHaveText('large.png');
+    await page.locator('#imageSelect').selectOption('action:settings');
+    await expect(page.locator('#autoSizeMarkersInput')).toBeChecked();
+    await expect(page.locator('#autoSizeHint')).toHaveText('Current image (2000 × 1600): Radius 48 px · Font 64 px');
+    await page.locator('#cancelSettingsBtn').click();
+
+    // Switch to small.png (400x300 -> shortSide = 300 -> Radius 9 px, Font 12 px)
+    await page.locator('#nextImageBtn').click();
+    await expect(page.locator('#filename-display')).toHaveText('small.png');
+    await page.locator('#imageSelect').selectOption('action:settings');
+    await expect(page.locator('#autoSizeHint')).toHaveText('Current image (400 × 300): Radius 9 px · Font 12 px');
+
+    // Unchecking switches hint to fixed pixel size and applies on save
+    await page.locator('#autoSizeMarkersInput').uncheck();
+    await expect(page.locator('#autoSizeHint')).toHaveText('Fixed pixel size (30 px radius · 40 px font) on all images.');
+    await page.locator('#saveSettingsBtn').click();
+
+    // Re-open settings to verify persistence
+    await page.locator('#imageSelect').selectOption('action:settings');
+    await expect(page.locator('#autoSizeMarkersInput')).not.toBeChecked();
+    await page.locator('#cancelSettingsBtn').click();
+});

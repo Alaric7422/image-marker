@@ -19,6 +19,7 @@ import {
     populateDragDataTransfer,
     inferImageMimeType,
     formatCanvasFont,
+    computeMarkerMetrics,
 } from '../export-utils.js';
 
 test('getTargetExportLimits returns 1920 for normal images and 3840 for combined images', () => {
@@ -357,4 +358,48 @@ test('encodeCanvasLossyAsync adapts quality, honors hints, supports cancellation
     });
     assert.equal(unsupportedRes.supported, false);
     assert.equal(unsupportedRes.cancelled, false);
+});
+
+test('computeMarkerMetrics scales proportionally by shorter image side when autoSize is enabled', () => {
+    // Fixed mode returns base dimensions unchanged
+    assert.deepEqual(
+        computeMarkerMetrics({ baseFontSize: 40, baseCircleRadius: 30, autoSize: false, imageWidth: 400, imageHeight: 300 }),
+        { fontSize: 40, circleRadius: 30, scale: 1 }
+    );
+
+    // 1000px reference image keeps exact base values
+    assert.deepEqual(
+        computeMarkerMetrics({ baseFontSize: 40, baseCircleRadius: 30, autoSize: true, imageWidth: 1600, imageHeight: 1000 }),
+        { fontSize: 40, circleRadius: 30, scale: 1 }
+    );
+
+    // Small image (400x300 -> shortSide 300 -> scale 0.3)
+    assert.deepEqual(
+        computeMarkerMetrics({ baseFontSize: 40, baseCircleRadius: 30, autoSize: true, imageWidth: 400, imageHeight: 300 }),
+        { fontSize: 12, circleRadius: 9, scale: 0.3 }
+    );
+
+    // Very tiny image clamps at readable floor (min radius 8, min font 10)
+    assert.deepEqual(
+        computeMarkerMetrics({ baseFontSize: 40, baseCircleRadius: 30, autoSize: true, imageWidth: 120, imageHeight: 80 }),
+        { fontSize: 10, circleRadius: 8, scale: 0.08 }
+    );
+
+    // Very tiny user-chosen base respects user base instead of inflating above it
+    assert.deepEqual(
+        computeMarkerMetrics({ baseFontSize: 6, baseCircleRadius: 5, autoSize: true, imageWidth: 100, imageHeight: 100 }),
+        { fontSize: 6, circleRadius: 5, scale: 0.1 }
+    );
+
+    // Large image (3000x4000 -> shortSide 3000 -> scale 3)
+    assert.deepEqual(
+        computeMarkerMetrics({ baseFontSize: 40, baseCircleRadius: 30, autoSize: true, imageWidth: 3000, imageHeight: 4000 }),
+        { fontSize: 120, circleRadius: 90, scale: 3 }
+    );
+
+    // Long narrow screenshot (600x5000 -> uses shortSide 600 -> scale 0.6)
+    assert.deepEqual(
+        computeMarkerMetrics({ baseFontSize: 40, baseCircleRadius: 30, autoSize: true, imageWidth: 600, imageHeight: 5000 }),
+        { fontSize: 24, circleRadius: 18, scale: 0.6 }
+    );
 });

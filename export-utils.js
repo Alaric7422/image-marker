@@ -542,3 +542,44 @@ export function formatCanvasFont(fontSize, fontFamily = 'Arial') {
         .join(', ');
     return `${safeSize}px ${formatted || 'Arial'}`;
 }
+
+export const DEFAULT_AUTO_SIZE_REFERENCE_PX = 1000;
+export const MIN_AUTO_CIRCLE_RADIUS = 8;
+export const MIN_AUTO_FONT_SIZE = 10;
+
+/**
+ * Computes effective marker circle radius and font size, optionally scaling
+ * proportionally to the image's shorter side (`Math.min(width, height)`).
+ * @param {{
+ *   baseFontSize: number,
+ *   baseCircleRadius: number,
+ *   autoSize?: boolean,
+ *   imageWidth?: number,
+ *   imageHeight?: number,
+ *   referenceSide?: number,
+ * }} params
+ * @returns {{ fontSize: number, circleRadius: number, scale: number }}
+ */
+export function computeMarkerMetrics({
+    baseFontSize,
+    baseCircleRadius,
+    autoSize = false,
+    imageWidth = 0,
+    imageHeight = 0,
+    referenceSide = DEFAULT_AUTO_SIZE_REFERENCE_PX,
+}) {
+    const safeFont = Math.max(1, Math.round(Number(baseFontSize)) || 40);
+    const safeRadius = Math.max(1, Math.round(Number(baseCircleRadius)) || 30);
+    if (!autoSize || !(imageWidth > 0 && imageHeight > 0) || !(referenceSide > 0)) {
+        return { fontSize: safeFont, circleRadius: safeRadius, scale: 1 };
+    }
+    const shortSide = Math.min(imageWidth, imageHeight);
+    const scale = shortSide / referenceSide;
+    const minRadius = Math.min(MIN_AUTO_CIRCLE_RADIUS, safeRadius);
+    const minFont = Math.min(MIN_AUTO_FONT_SIZE, safeFont);
+    return {
+        fontSize: Math.max(minFont, Math.round(safeFont * scale)),
+        circleRadius: Math.max(minRadius, Math.round(safeRadius * scale)),
+        scale,
+    };
+}

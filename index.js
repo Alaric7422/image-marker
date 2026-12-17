@@ -1,5 +1,6 @@
 
 import { openCombineDialog } from './combine-images.js';
+import { createMarkerSidebar } from './marker-sidebar.js';
 import {
     DEFAULT_WEBP_QUALITY,
     DEFAULT_JPEG_QUALITY,
@@ -20,6 +21,7 @@ import {
     populateDragDataTransfer,
     inferImageMimeType,
     formatCanvasFont,
+    computeMarkerMetrics,
 } from './export-utils.js';
 
 // @ts-nocheck
@@ -115,6 +117,7 @@ class ImageEditor {
     dragExportInFlight = null;
     dprAbortController = null;
     settings = {
+        autoSizeMarkers: true,
         fontFamily: "Arial",
         fontSize: 40,
         fontColor: "#000000",
@@ -138,7 +141,16 @@ class ImageEditor {
     SINGLE_TOUCH_DRAG_THRESHOLD = 8; // pixels
     longPressTimeoutId = null; // Timeout for mobile long-press delete
     longPressTriggered = false; // Flag to prevent placing marker after long-press delete
-    constructor() {
+    isActive = () => true;
+    onSwitchMode = () => {};
+    onSendToCutter = () => {};
+    pendingFitOnActivate = false;
+    markerSidebar = null;
+    canvasResizeObserver = null;
+    constructor(options = {}) {
+        this.isActive = options.isActive || (() => true);
+        this.onSwitchMode = options.onSwitchMode || (() => {});
+        this.onSendToCutter = options.onSendToCutter || (() => {});
         this.canvas = document.getElementById('imageCanvas');
         this.ctx = this.canvas.getContext('2d');
         // Toolbar
@@ -167,6 +179,8 @@ class ImageEditor {
         this.statusBar = document.getElementById('statusBar');
         // Settings Modal
         this.settingsModal = document.getElementById('settingsModal');
+        this.autoSizeMarkersInput = document.getElementById('autoSizeMarkersInput');
+        this.autoSizeHint = document.getElementById('autoSizeHint');
         this.fontSizeInput = document.getElementById('fontSizeInput');
         this.circleRadiusInput = document.getElementById('circleRadiusInput');
         this.fontColorInput = document.getElementById('fontColorInput');
@@ -184,11 +198,53 @@ class ImageEditor {
         this.confirmModalConfirmBtn = document.getElementById('confirmModalConfirmBtn');
         this.confirmModalCancelBtn = document.getElementById('confirmModalCancelBtn');
         this.loadSettings();
+        this.initMarkerSidebar();
         this.bindEvents();
         this.updateButtonStates();
         this.resizeCanvas();
         this.updateCursorStyle();
         this.updateImageDropdown(); // New: Initial population
+    }
+    initMarkerSidebar() {
+        const sidebarEl = document.getElementById('markerSidebar');
+        const backdropEl = document.getElementById('markerSidebarBackdrop');
+        const toggleBtn = document.getElementById('markerToggleSidebarBtn');
+        const toggleArrowEl = document.getElementById('markerToggleSidebarArrow');
+        const toggleCountEl = document.getElementById('markerToggleImageCount');
+        const listEl = document.getElementById('markerImageList');
+        const headerCountEl = document.getElementById('markerSidebarCount');
+        const combineBtn = document.getElementById('markerSidebarCombineBtn');
+        const sendAllBtn = document.getElementById('markerSidebarSendAllBtn');
+        if (!sidebarEl || !listEl || !toggleBtn) return;
+        this.markerSidebar = createMarkerSidebar({
+            sidebarEl,
+            backdropEl,
+            toggleBtn,
+            toggleArrowEl,
+            toggleCountEl,
+            listEl,
+            headerCountEl,
+            combineBtn,
+            sendAllBtn,
+            onSelect: (idx) => {
+                if (idx < 0 || idx >= this.loadedImages.length || idx === this.currentImageIndex) return;
+                this.saveCurrentState();
+                this.switchToImage(idx);
+                this.showStatus(`Switched to image: ${this.truncateFilename(this.loadedImages[idx].name)}`, false, 1500);
+            },
+            onReorder: (fromIdx, toIdx) => this.reorderLoadedImage(fromIdx, toIdx),
+            onDelete: (idx) => this.deleteImageAtIndex(idx),
+            onSendOneToCutter: (idx) => this.sendImagesToCutter([idx]),
+            onSendAllToCutter: () => this.sendImagesToCutter('all'),
+            onCombine: () => this.openCombineImagesDialog(),
+        });
+    }
+    syncMarkerSidebar() {
+        if (!this.markerSidebar) return;
+        if (this.currentImageIndex !== -1 && this.loadedImages[this.currentImageIndex]) {
+            this.loadedImages[this.currentImageIndex].history = [...this.history];
+        }
+        this.markerSidebar.render(this.loadedImages, this.currentImageIndex);
     }
     bindEvents() {
         if (this.toolbarElement) {
@@ -214,7 +270,10 @@ class ImageEditor {
         this.copyImageBtn.addEventListener('click', () => this.copyImageToClipboard());
         this.pasteImageBtn.addEventListener('click', () => this.handlePaste());
         if (this.clearAllImagesBtn) this.clearAllImagesBtn.addEventListener('click', () => this.confirmAndClearAllImages());
-        document.addEventListener('paste', (e) => this.handleNativePaste(e));
+        document.addEventListener('paste', (e) => {
+            if (!this.isActive()) return;
+            this.handleNativePaste(e);
+        });
         this.resetZoomBtn.addEventListener('click', () => this.resetZoomAndPan());
         if (this.settingsBtn) this.settingsBtn.addEventListener('click', () => this.openSettingsModal());
         // Canvas Mouse Events
@@ -222,7 +281,10 @@ class ImageEditor {
         this.canvas.addEventListener('wheel', (e) => this.handleWheelZoom(e), { passive: false });
         this.canvas.addEventListener('mousedown', (e) => this.handleMouseDown(e));
         this.canvas.addEventListener('mousemove', (e) => this.handleMouseMove(e));
-        window.addEventListener('mouseup', (e) => this.handleMouseUp(e));
+        window.addEventListener('mouseup', (e) => {
+            if (!this.isActive()) return;
+            this.handleMouseUp(e);
+        });
         this.canvas.addEventListener('mouseleave', () => this.handleCanvasMouseLeave());
         this.canvas.addEventListener('dragstart', (e) => this.handleCanvasDragStart(e));
         this.canvas.addEventListener('dragend', (e) => this.handleCanvasDragEnd(e));
@@ -251,11 +313,26 @@ class ImageEditor {
         // Settings Modal
         this.saveSettingsBtn.addEventListener('click', () => this.applyAndSaveSettings());
         this.cancelSettingsBtn.addEventListener('click', () => this.closeSettingsModal());
+        if (this.autoSizeMarkersInput) {
+            this.autoSizeMarkersInput.addEventListener('change', () => this.updateAutoSizeHint());
+        }
+        this.fontSizeInput.addEventListener('input', () => this.updateAutoSizeHint());
+        this.circleRadiusInput.addEventListener('input', () => this.updateAutoSizeHint());
         // Confirm Modal
         this.confirmModalConfirmBtn.addEventListener('click', () => this.handleConfirmDialogAction());
         this.confirmModalCancelBtn.addEventListener('click', () => this.closeConfirmModal());
-        window.addEventListener('resize', () => this.resizeCanvas());
+        window.addEventListener('resize', () => {
+            if (!this.isActive()) return;
+            this.resizeCanvas();
+        });
+        if (typeof ResizeObserver !== 'undefined' && this.canvasDropArea) {
+            this.canvasResizeObserver = new ResizeObserver(() => {
+                if (this.isActive()) this.resizeCanvas();
+            });
+            this.canvasResizeObserver.observe(this.canvasDropArea);
+        }
         document.addEventListener('keydown', (e) => {
+            if (!this.isActive()) return;
             if (this.isNativeDialogOpen()) return;
             if (e.key === 'Escape') {
                 if (this.settingsModal.style.display === 'flex') {
@@ -265,6 +342,10 @@ class ImageEditor {
                 }
                 if (this.confirmModal && this.confirmModal.style.display === 'flex') {
                     this.closeConfirmModal();
+                    e.preventDefault();
+                    return;
+                }
+                if (this.markerSidebar?.closeIfNarrow()) {
                     e.preventDefault();
                     return;
                 }
@@ -278,6 +359,7 @@ class ImageEditor {
             this.handleKeyboardShortcuts(e);
         });
         document.addEventListener('keyup', (e) => {
+            if (!this.isActive()) return;
             if (e.code === 'Space') {
                 this.isSpacePressed = false;
                 this.updateCursorStyle();
@@ -308,6 +390,11 @@ class ImageEditor {
     handleKeyboardShortcuts(e) {
         if (this.isAnyModalOpen()) return;
         if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLSelectElement) {
+            return;
+        }
+        if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+            e.preventDefault();
+            this.markerSidebar?.toggle();
             return;
         }
         // Spacebar for panning
@@ -408,8 +495,9 @@ class ImageEditor {
         }
     }
     resizeCanvas() {
+        if (!this.isActive()) return;
         const container = this.canvas.parentElement;
-        if (!container) return;
+        if (!container || container.clientWidth <= 0 || container.clientHeight <= 0) return;
         this.dpr = window.devicePixelRatio || 1;
         this.displayWidth = container.clientWidth;
         this.displayHeight = container.clientHeight;
@@ -533,7 +621,7 @@ class ImageEditor {
         if (files.length) await this.importFiles(files, true);
     }
     handleDragOver(event) {
-        if (this.isDraggingOut) return;
+        if (this.isDraggingOut || !event.dataTransfer?.types?.includes('Files')) return;
         event.preventDefault();
         event.stopPropagation();
         if (event.dataTransfer) {
@@ -542,7 +630,7 @@ class ImageEditor {
         this.canvasDropArea.style.borderColor = 'var(--button-mode-active-bg)';
     }
     async handleDrop(event) {
-        if (this.isDraggingOut) return;
+        if (this.isDraggingOut || !event.dataTransfer?.types?.includes('Files')) return;
         event.preventDefault();
         event.stopPropagation();
         this.canvasDropArea.style.borderColor = 'var(--input-border)';
@@ -649,6 +737,7 @@ class ImageEditor {
             return;
         }
         this.currentImageIndex = index;
+        this.pendingFitOnActivate = false;
         const current = this.loadedImages[this.currentImageIndex];
         this.originalImage = current.image;
         this.history = current.history || [];
@@ -709,6 +798,12 @@ class ImageEditor {
                     break;
                 case 'combine_images':
                     this.openCombineImagesDialog();
+                    break;
+                case 'send_current_to_cutter':
+                    this.sendImagesToCutter([this.currentImageIndex]);
+                    break;
+                case 'send_all_to_cutter':
+                    this.sendImagesToCutter('all');
                     break;
                 case 'move_prev':
                     this.moveCurrentImage(-1);
@@ -794,22 +889,130 @@ class ImageEditor {
     }
     deleteCurrentImage() {
         if (this.currentImageIndex < 0 || this.currentImageIndex >= this.loadedImages.length) return;
-        const currentName = this.truncateFilename(this.loadedImages[this.currentImageIndex].name);
-        this.openConfirmModal(`Are you sure you want to delete image "${currentName}"?`, () => this.performDeleteCurrentImage());
+        this.deleteImageAtIndex(this.currentImageIndex);
+    }
+    deleteImageAtIndex(index) {
+        if (index < 0 || index >= this.loadedImages.length) return;
+        const targetName = this.truncateFilename(this.loadedImages[index].name);
+        this.openConfirmModal(`Are you sure you want to delete image "${targetName}"?`, () => this.performDeleteImageAtIndex(index));
     }
     performDeleteCurrentImage() {
-        if (this.currentImageIndex < 0 || this.currentImageIndex >= this.loadedImages.length) return;
-        this.loadedImages.splice(this.currentImageIndex, 1);
+        this.performDeleteImageAtIndex(this.currentImageIndex);
+    }
+    performDeleteImageAtIndex(index) {
+        if (index < 0 || index >= this.loadedImages.length) return;
+        const deletingCurrent = index === this.currentImageIndex;
+        this.loadedImages.splice(index, 1);
         if (this.loadedImages.length === 0) {
             this.performClearAllImages();
             return;
         }
-        let nextIndex = this.currentImageIndex;
-        if (nextIndex >= this.loadedImages.length) {
-            nextIndex = this.loadedImages.length - 1;
+        if (deletingCurrent) {
+            let nextIndex = index;
+            if (nextIndex >= this.loadedImages.length) {
+                nextIndex = this.loadedImages.length - 1;
+            }
+            this.switchToImage(nextIndex);
+        } else {
+            if (index < this.currentImageIndex) {
+                this.currentImageIndex--;
+            }
+            this.updateButtonStates();
+            this.updateImageDropdown();
         }
-        this.switchToImage(nextIndex);
         this.showStatus("Image deleted.", false, 1500);
+    }
+    reorderLoadedImage(fromIdx, toIdx) {
+        if (
+            fromIdx < 0 ||
+            toIdx < 0 ||
+            fromIdx >= this.loadedImages.length ||
+            toIdx >= this.loadedImages.length ||
+            fromIdx === toIdx
+        ) {
+            return;
+        }
+        this.saveCurrentState();
+        const currentItem = this.loadedImages[this.currentImageIndex];
+        const [movedItem] = this.loadedImages.splice(fromIdx, 1);
+        this.loadedImages.splice(toIdx, 0, movedItem);
+        this.currentImageIndex = this.loadedImages.indexOf(currentItem);
+        this.updateButtonStates();
+        this.updateImageDropdown();
+        this.showStatus(`Moved image to position ${toIdx + 1} of ${this.loadedImages.length}.`, false, 1500);
+    }
+    appendExternalImages(items, { switchToFirst = false } = {}) {
+        if (!Array.isArray(items) || items.length === 0) return;
+        if (this.currentImageIndex !== -1) {
+            this.saveCurrentState();
+        }
+        const entries = items.map(item => this.createImageEntry({ ...item, isCombined: false }));
+        const firstNewIndex = this.loadedImages.length;
+        this.loadedImages.push(...entries);
+        if (switchToFirst) {
+            this.switchToImage(firstNewIndex);
+            return;
+        }
+        if (this.currentImageIndex === -1 && this.loadedImages.length > 0) {
+            this.currentImageIndex = 0;
+            const current = this.loadedImages[0];
+            this.originalImage = current.image;
+            this.history = current.history || [];
+            this.undoStack = current.undoStack || [];
+            this.redoStack = current.redoStack || [];
+            this.counterA = current.counterA || 1;
+            this.counterB = current.counterB || 1;
+            this.hoveredMarkerIndex = -1;
+            this.filenameDisplay.textContent = this.truncateFilename(current.name);
+            this.filenameDisplay.title = current.name;
+            this.dimensionsDisplay.textContent = `${this.originalImage.naturalWidth} x ${this.originalImage.naturalHeight} px`;
+            this.pendingFitOnActivate = true;
+            this.invalidateDragExportCache(false);
+        }
+        this.updateButtonStates();
+        this.updateCursorStyle();
+        this.updateImageDropdown();
+    }
+    sendImagesToCutter(target) {
+        if (this.loadedImages.length === 0) {
+            this.showStatus("Load at least one image first.", true);
+            return;
+        }
+        let selectedEntries = [];
+        if (target === 'all') {
+            selectedEntries = this.loadedImages;
+        } else if (Array.isArray(target)) {
+            selectedEntries = target
+                .filter(idx => idx >= 0 && idx < this.loadedImages.length)
+                .map(idx => this.loadedImages[idx]);
+        } else if (this.currentImageIndex >= 0 && this.currentImageIndex < this.loadedImages.length) {
+            selectedEntries = [this.loadedImages[this.currentImageIndex]];
+        }
+        if (selectedEntries.length === 0) return;
+        const payload = selectedEntries.map(entry => ({
+            name: entry.name,
+            image: entry.image,
+        }));
+        this.onSendToCutter(payload);
+    }
+    onActivated() {
+        this.resizeCanvas();
+        if (this.pendingFitOnActivate && this.originalImage) {
+            this.pendingFitOnActivate = false;
+            this.panX = 0;
+            this.panY = 0;
+            this.resetZoomAndPan(true);
+        }
+        this.syncMarkerSidebar();
+    }
+    onDeactivated() {
+        this.isSpacePressed = false;
+        this.isPanning = false;
+        this.leftButtonDown = false;
+        this.dragHoldStart = null;
+        this.clearDragHoldTimer();
+        this.resetDragOutReadyVisuals();
+        this.updateCursorStyle();
     }
     updateImageDropdown() {
         this.imageSelectElement.innerHTML = ''; // Clear existing options
@@ -830,6 +1033,7 @@ class ImageEditor {
             setOpt.textContent = '⚙️ ตั้งค่า (Settings)';
             toolsGroup.appendChild(setOpt);
             this.imageSelectElement.appendChild(toolsGroup);
+            this.syncMarkerSidebar();
             return;
         }
 
@@ -889,6 +1093,8 @@ class ImageEditor {
 
         addActionOption('insert_after', '➕ แทรกภาพต่อจากนี้... (Insert)');
         addActionOption('combine_images', '🧩 รวมภาพหลายภาพ... (Combine)');
+        addActionOption('send_current_to_cutter', '✂️ ตัดช่องภาพนี้ (Send to Cutter)');
+        addActionOption('send_all_to_cutter', '✂️ ส่งทุกภาพไปตัดช่อง (Send All to Cutter)', this.loadedImages.length <= 1);
         addActionOption('move_prev', '⬅️ ย้ายภาพนี้ไปก่อนหน้า (Move Prev)', this.currentImageIndex <= 0);
         addActionOption('move_next', '➡️ ย้ายภาพนี้ไปถัดไป (Move Next)', this.currentImageIndex >= this.loadedImages.length - 1);
         addActionOption('sort_name', '🔤 จัดเรียงชื่อไฟล์ (A-Z Sort)', this.loadedImages.length <= 1);
@@ -914,6 +1120,7 @@ class ImageEditor {
         if (this.currentImageIndex !== -1) {
             this.imageSelectElement.value = this.currentImageIndex.toString();
         }
+        this.syncMarkerSidebar();
     }
     clearCanvasAndState() {
         this.originalImage = null;
@@ -1051,22 +1258,24 @@ class ImageEditor {
 
         const number = this.drawingMode === 'A' ? this.counterA++ : this.counterB++;
         const fillColor = this.drawingMode === 'A' ? this.settings.circleFillColorA : this.settings.circleFillColorB;
+        const { fontSize, circleRadius } = this.getEffectiveMarkerMetrics();
         const marker = {
             x: originalX,
             y: originalY,
             number: number,
             mode: this.drawingMode,
-            font: formatCanvasFont(this.settings.fontSize, this.settings.fontFamily),
+            font: formatCanvasFont(fontSize, this.settings.fontFamily),
             fontFamily: this.settings.fontFamily,
-            fontSize: this.settings.fontSize,
+            fontSize,
             fontColor: this.settings.fontColor,
-            circleRadius: this.settings.circleRadius,
+            circleRadius,
             fillColor: fillColor,
             outlineColor: this.settings.circleOutlineColor,
         };
         this.history.push(marker);
         this.redrawCanvas();
         this.updateButtonStates();
+        this.syncMarkerSidebar();
         this.invalidateDragExportCache(true);
         this.showStatus(`Placed Mode ${marker.mode} #${marker.number}.`, false, 1500);
     }
@@ -1082,6 +1291,7 @@ class ImageEditor {
         this.hoveredMarkerIndex = -1;
         this.redrawCanvas();
         this.updateButtonStates();
+        this.syncMarkerSidebar();
         this.updateCursorStyle();
         this.invalidateDragExportCache(true);
         this.showStatus(`Deleted Mode ${removed.mode} #${removed.number}. Auto-renumbered.`, false, 2000);
@@ -1115,6 +1325,7 @@ class ImageEditor {
         this.hoveredMarkerIndex = -1;
         this.redrawCanvas();
         this.updateButtonStates();
+        this.syncMarkerSidebar();
         this.updateCursorStyle();
         this.invalidateDragExportCache(true);
         this.showStatus("Undone.", false, 1500);
@@ -1134,6 +1345,7 @@ class ImageEditor {
         this.hoveredMarkerIndex = -1;
         this.redrawCanvas();
         this.updateButtonStates();
+        this.syncMarkerSidebar();
         this.updateCursorStyle();
         this.invalidateDragExportCache(true);
         this.showStatus("Redone.", false, 1500);
@@ -2302,7 +2514,46 @@ class ImageEditor {
         return name;
     }
     // --- Settings Modal Logic ---
+    getEffectiveMarkerMetrics(image = this.originalImage, overrides = null) {
+        const autoSize = overrides?.autoSizeMarkers ?? this.settings.autoSizeMarkers;
+        const baseFontSize = overrides?.fontSize ?? this.settings.fontSize;
+        const baseCircleRadius = overrides?.circleRadius ?? this.settings.circleRadius;
+        return computeMarkerMetrics({
+            baseFontSize,
+            baseCircleRadius,
+            autoSize: Boolean(autoSize),
+            imageWidth: image?.naturalWidth || 0,
+            imageHeight: image?.naturalHeight || 0,
+        });
+    }
+    updateAutoSizeHint() {
+        if (!this.autoSizeHint) return;
+        const autoSize = this.autoSizeMarkersInput
+            ? Boolean(this.autoSizeMarkersInput.checked)
+            : Boolean(this.settings.autoSizeMarkers);
+        const parsedFont = parseInt(this.fontSizeInput.value, 10);
+        const parsedRadius = parseInt(this.circleRadiusInput.value, 10);
+        const baseFontSize = Number.isInteger(parsedFont) && parsedFont > 0 ? parsedFont : this.settings.fontSize;
+        const baseCircleRadius = Number.isInteger(parsedRadius) && parsedRadius > 0 ? parsedRadius : this.settings.circleRadius;
+        if (!autoSize) {
+            this.autoSizeHint.textContent = `Fixed pixel size (${baseCircleRadius} px radius · ${baseFontSize} px font) on all images.`;
+            return;
+        }
+        if (this.originalImage && this.originalImage.naturalWidth > 0 && this.originalImage.naturalHeight > 0) {
+            const { fontSize, circleRadius } = this.getEffectiveMarkerMetrics(this.originalImage, {
+                autoSizeMarkers: true,
+                fontSize: baseFontSize,
+                circleRadius: baseCircleRadius,
+            });
+            this.autoSizeHint.textContent = `Current image (${this.originalImage.naturalWidth} × ${this.originalImage.naturalHeight}): Radius ${circleRadius} px · Font ${fontSize} px`;
+            return;
+        }
+        this.autoSizeHint.textContent = 'Scales proportionally to each image\'s shorter side (base 1000 px).';
+    }
     openSettingsModal() {
+        if (this.autoSizeMarkersInput) {
+            this.autoSizeMarkersInput.checked = Boolean(this.settings.autoSizeMarkers);
+        }
         this.fontSizeInput.value = this.settings.fontSize.toString();
         this.circleRadiusInput.value = this.settings.circleRadius.toString();
         this.fontColorInput.value = this.settings.fontColor;
@@ -2312,6 +2563,7 @@ class ImageEditor {
         this.fontFamilyInput.value = this.settings.fontFamily;
         if (this.saveFormatSelect) this.saveFormatSelect.value = this.settings.saveFormat;
         if (this.webpQualityInput) this.webpQualityInput.value = this.settings.webpQuality.toString();
+        this.updateAutoSizeHint();
         this.settingsModal.style.display = 'flex';
         this.settingsModal.setAttribute('aria-hidden', 'false');
         this.fontSizeInput.focus();
@@ -2335,6 +2587,9 @@ class ImageEditor {
             if (this.webpQualityInput) this.webpQualityInput.value = this.settings.webpQuality.toString();
             return;
         }
+        this.settings.autoSizeMarkers = this.autoSizeMarkersInput
+            ? Boolean(this.autoSizeMarkersInput.checked)
+            : Boolean(this.settings.autoSizeMarkers);
         this.settings.fontSize = newFontSize;
         this.settings.circleRadius = newRadius;
         this.settings.fontColor = this.fontColorInput.value;
@@ -2346,19 +2601,21 @@ class ImageEditor {
         this.settings.saveFormat = ['auto', 'webp', 'png', 'jpeg'].includes(selectedFormat) ? selectedFormat : 'auto';
         this.settings.webpQuality = newWebpQuality;
         if (this.originalImage && this.history.length > 0) {
+            const { fontSize, circleRadius } = this.getEffectiveMarkerMetrics();
             this.saveStateForUndo();
             this.redoStack = [];
             this.history.forEach(marker => {
-                marker.fontSize = this.settings.fontSize;
+                marker.fontSize = fontSize;
                 marker.fontFamily = this.settings.fontFamily;
-                marker.font = formatCanvasFont(this.settings.fontSize, this.settings.fontFamily);
+                marker.font = formatCanvasFont(fontSize, this.settings.fontFamily);
                 marker.fontColor = this.settings.fontColor;
-                marker.circleRadius = this.settings.circleRadius;
+                marker.circleRadius = circleRadius;
                 marker.outlineColor = this.settings.circleOutlineColor;
                 marker.fillColor = marker.mode === 'A' ? this.settings.circleFillColorA : this.settings.circleFillColorB;
             });
             this.redrawCanvas();
             this.updateButtonStates();
+            this.syncMarkerSidebar();
             this.showStatus("Settings applied and image updated.", false);
         }
         else {
@@ -2388,6 +2645,9 @@ class ImageEditor {
                 const parsed = JSON.parse(savedSettings);
                 if (parsed && typeof parsed === 'object') {
                     this.settings = { ...this.settings, ...parsed };
+                    this.settings.autoSizeMarkers = typeof this.settings.autoSizeMarkers === 'boolean'
+                        ? this.settings.autoSizeMarkers
+                        : true;
                     const parsedFontSize = Number(this.settings.fontSize);
                     this.settings.fontSize = Number.isInteger(parsedFontSize) && parsedFontSize > 0 ? parsedFontSize : 40;
                     const parsedRadius = Number(this.settings.circleRadius);
@@ -2405,6 +2665,9 @@ class ImageEditor {
                 console.error("Failed to parse saved settings:", e);
                 try { localStorage.removeItem('imageEditorSettings'); } catch { }
             }
+        }
+        if (this.autoSizeMarkersInput) {
+            this.autoSizeMarkersInput.checked = Boolean(this.settings.autoSizeMarkers);
         }
         this.fontSizeInput.value = this.settings.fontSize.toString();
         this.circleRadiusInput.value = this.settings.circleRadius.toString();
@@ -2436,4 +2699,77 @@ class ImageEditor {
         this.closeConfirmModal();
     }
 }
-new ImageEditor();
+const markerAppEl = document.getElementById('markerApp');
+const cutterAppEl = document.getElementById('cutterApp');
+const markerModeToggleBtn = document.getElementById('markerModeToggleBtn');
+
+let activeMode = 'marker';
+let cutterApp = null;
+let cutterMountPromise = null;
+
+async function ensureCutterMounted() {
+    if (cutterApp) return cutterApp;
+    if (!cutterMountPromise) {
+        cutterMountPromise = (async () => {
+            const { mountCutterApp } = await import('./src/cutter/cutter-app.js');
+            cutterApp = mountCutterApp({
+                rootEl: cutterAppEl,
+                isActive: () => activeMode === 'cutter',
+                onSwitchMode: switchAppMode,
+                onSendImagesToMarker: handleReceiveFromCutter,
+                importPdf: async (file) => {
+                    const { importPdf } = await import('./pdf-import.js');
+                    return importPdf(file);
+                },
+            });
+            return cutterApp;
+        })();
+    }
+    return cutterMountPromise;
+}
+
+async function switchAppMode(nextMode) {
+    if (nextMode !== 'marker' && nextMode !== 'cutter') return;
+    if (nextMode === activeMode) return;
+    if (nextMode === 'cutter') {
+        await ensureCutterMounted();
+    }
+    if (activeMode === 'marker') {
+        editor.onDeactivated();
+    } else {
+        cutterApp?.onDeactivated();
+    }
+    activeMode = nextMode;
+    markerAppEl?.classList.toggle('app-view-hidden', nextMode !== 'marker');
+    cutterAppEl?.classList.toggle('app-view-hidden', nextMode !== 'cutter');
+    if (nextMode === 'marker') {
+        editor.onActivated();
+    } else {
+        cutterApp?.onActivated();
+    }
+}
+
+async function handleReceiveFromCutter(items, { switchToMarker = false } = {}) {
+    if (!Array.isArray(items) || items.length === 0) return;
+    if (switchToMarker) {
+        await switchAppMode('marker');
+        editor.appendExternalImages(items, { switchToFirst: true });
+        editor.showStatus(`Received ${items.length} panel(s) from Panel Cutter.`, false, 3500);
+    } else {
+        editor.appendExternalImages(items, { switchToFirst: false });
+    }
+}
+
+async function handleSendFromMarkerToCutter(items) {
+    if (!Array.isArray(items) || items.length === 0) return;
+    await switchAppMode('cutter');
+    cutterApp?.addPagesFromExternalImages(items);
+}
+
+const editor = new ImageEditor({
+    isActive: () => activeMode === 'marker',
+    onSwitchMode: switchAppMode,
+    onSendToCutter: handleSendFromMarkerToCutter,
+});
+
+markerModeToggleBtn?.addEventListener('click', () => switchAppMode('cutter'));
